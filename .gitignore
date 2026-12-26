@@ -49,3 +49,8 @@ frontend/dist/
 frontend/.vite/
 blob-report/
 *.har
+
+# Local working notes and redundant guides
+/DEVELOPMENT.md
+/PROGRESS.md
+/frontend/README.md

@@ -1,8 +1,165 @@
-# Deploy E-Theatre on a free budget
+# Deploy E-Theatre to Render
 
-Use this setup for a hobby site or staging. Render [advises against Free instances for production workloads](https://render.com/docs/free). The same image supports an always-on ASGI service behind a trusted HTTPS proxy. No cloud resources are created by this repository.
+**Goal** — one public HTTPS address for React, Django and WebSockets. Neon stores the accounts, rooms and chat. Render Key Value connects WebSocket clients. LiveKit is optional. You can complete the first deployment with a browser and one local command to generate a secret.
 
-## Budget and limits
+Use the free setup for a hobby site or staging. [Render advises against Free instances for production workloads](https://render.com/docs/free). Choose only **Free** or **Build**. Stop if a provider requires a paid upgrade. Review [free plan limits](#free-plan-limits) before signing up.
+
+## Step 1 — Confirm the GitHub version
+
+1. Sign in to [GitHub](https://github.com/login) or [create an account](https://github.com/signup). You need access to the repository you will deploy.
+2. Open [E-Theatre on GitHub](https://github.com/aftab-exr/e-theatre-app). Select **main**. Confirm the root contains `Dockerfile`, `requirements.txt`, `backend/` and `frontend/`.
+3. For the latest invitation and presence changes, check that `backend/rooms/migrations/0003_alter_presence_seen_message_chat_room_recent.py` is present. If it is missing, publish the local changes first. Render can only see commits on GitHub. From the repository root, with your reviewed changes committed on the feature branch, run
+
+   ```sh
+   git status --short --branch
+   git push -u origin development/security-and-presence
+   ```
+
+   On GitHub choose **Pull requests → New pull request**. Set base to `main` and compare to `development/security-and-presence`. Review the files, create the pull request, wait for **E-Theatre checks** to pass and merge. Skip this step if the changes are already on main.
+4. Open [Actions](https://github.com/aftab-exr/e-theatre-app/actions). Check that the latest main commit passed. Record its short commit ID so you can verify what Render deployed.
+5. Rotate any previously exposed credentials at their providers. Older commits contain a Django key and database credentials. Never reuse them. Keep secrets out of GitHub, screenshots and frontend variables.
+
+## Step 2 — Create the accounts and choose a region
+
+1. Open the [Render dashboard](https://dashboard.render.com/). Sign up with GitHub or email, verify your account and select a free personal workspace.
+2. Open the [Neon console](https://console.neon.tech/). Sign up and choose Free. Enable two-factor authentication wherever available.
+3. Pick a Render region close to your viewers. Use **the same Render region and workspace** for the web service and Key Value. Choose a nearby Neon region.
+4. Have a password manager ready. You will collect three private values in the next steps.
+
+## Step 3 — Create PostgreSQL in Neon
+
+1. Select **New project**. Enter `e-theatre`, choose PostgreSQL 17 if offered, select the nearby region and create the project.
+2. Open **Connect**. Select the intended branch, database and owner role. Use a dedicated database. Leave the database name as Neon created it.
+3. Switch **Connection pooling** off for this single-service setup. Choose the connection string format. Copy the complete URI starting with `postgresql://`, including everything after the question mark. Preserve the TLS options.
+4. Save it privately under **DATABASE_URL**. If the dialog displays a command such as `psql '…'`, copy only the URI inside the quotes.
+
+**Checkpoint** — you have one Neon connection string. There is no need to create tables manually. See [Neon connection instructions](https://neon.com/docs/connect/connect-from-any-app).
+
+## Step 4 — Create Redis-compatible storage in Render
+
+1. In Render select **New → Key Value**. Name it `e-theatre-cache`.
+2. Pick the region from step 2 and select **Free**. Leave external access disabled. Enable internal authentication if offered.
+3. Choose **Create Key Value** and wait for it to become available.
+4. Open its connection details and copy the **Internal URL** including any credentials. Save it as **REDIS_URL**. Preserve the supplied `redis://` or `rediss://` scheme.
+
+**Checkpoint** — you now have two different connection strings. The [internal Key Value URL](https://render.com/docs/key-value) works from Render services in that workspace and region. Do not substitute localhost or use it from your laptop.
+
+## Step 5 — Generate the Django secret
+
+Open a private terminal on Fedora and run
+
+```sh
+openssl rand -hex 48
+```
+
+Save the entire 96-character output as **SECRET_KEY**. Keep it stable across redeploys. Changing it signs users out and invalidates private invitations. Use different secrets for local development and public hosting.
+
+## Step 6 — Create one Docker web service
+
+1. In Render choose **New → Web Service → Git Provider**. Connect GitHub and authorize access to the E-Theatre repository only.
+2. Select `aftab-exr/e-theatre-app` or your fork. Choose **Connect**.
+3. Fill in the form below. Keep it open for step 7.
+
+| Render field | What to enter |
+| --- | --- |
+| Name | A unique name such as `e-theatre-yourname` |
+| Region | Same region as Key Value |
+| Branch | `main` |
+| Language / Runtime | Docker |
+| Root Directory | Leave empty to use the repository root |
+| Dockerfile Path | `./Dockerfile` |
+| Docker Build Context Directory | Repository root (`.`) |
+| Docker Command / Pre-Deploy Command | Leave both empty |
+| Instance Type | Free |
+| Health Check Path | `/health/` including the trailing slash |
+| Auto-Deploy | Off for manual releases |
+| Persistent disk | None |
+
+The [Dockerfile](Dockerfile) builds React, installs Python dependencies and collects static files. You do not need a second service for Vite, a static site, a custom build command or a public Redis port. See [Render Docker configuration](https://render.com/docs/docker).
+
+## Step 7 — Enter the environment variables
+
+Under **Environment Variables**, add each name and value separately. Paste raw values without shell quotes, backticks or an `export` prefix.
+
+| Name | Value |
+| --- | --- |
+| `PRODUCTION` | `1` |
+| `DEBUG` | `0` |
+| `SECRET_KEY` | Output from step 5 |
+| `DATABASE_URL` | Complete Neon URI from step 3 |
+| `REDIS_URL` | Internal Key Value URL from step 4 |
+| `ALLOWED_HOSTS` | Render hostname only, for example `e-theatre-yourname.onrender.com` |
+| `NUM_PROXIES` | Start with `0`. Review the proxy guidance below if different users share login limits. |
+
+Use the hostname shown by Render. If the final address is still unknown, start with the name from step 6 followed by `.onrender.com` and correct it in step 8. Exclude `https://`, ports, paths, spaces and wildcards. Leave `PORT` to Render. Skip `POSTGRES_PASSWORD`, which is for local Compose. Leave all three LiveKit variables unset during the first deployment.
+
+## Step 8 — Deploy and verify migrations
+
+1. Select **Create Web Service** or **Deploy Web Service**. Open the service **Events** and **Logs**. Verify the Git commit matches step 1.
+2. Check the assigned URL at the top of the service page. If Render added a suffix, open **Environment → Edit**, correct `ALLOWED_HOSTS`, then choose **Save and deploy**. [Save only](https://render.com/docs/configure-environment-variables) waits for a later deploy.
+3. Wait for the Docker build. Each startup runs `python manage.py migrate --noinput` and then Daphne on [Render’s assigned port](https://render.com/docs/web-services#port-binding). A failed migration stops startup. On a fresh database expect lines like
+
+   ```text
+   Applying rooms.0003_alter_presence_seen_message_chat_room_recent... OK
+   Listening on TCP address 0.0.0.0:...
+   ```
+
+   On later deploys, `No migrations to apply` is normal. Do not run migrations from your laptop against the hosted database.
+4. Wait for **Live**. Open the following paths in a private browser window using your actual hostname.
+
+| URL path | Expected result |
+| --- | --- |
+| `/health/` | HTTP 200 with `{"status":"ok"}` |
+| `/auth/me/` | JSON with `{"user":null}` before login |
+| `/` | E-Theatre landing page |
+| `/login` | Login form that still appears after refresh |
+
+[Render health checks](https://render.com/docs/health-checks) confirm HTTP availability. Step 9 tests the database and real-time features.
+
+## Step 9 — Test with two separate accounts
+
+1. Open the HTTPS site in a normal browser and a private window or another device. Register account A and account B with different usernames and emails. Refresh both, log out of B and sign back in.
+2. As A, create a public theatre. As B, search for it, join, send a chat message and leave. End the room as A.
+3. As A, create an invite-only theatre. Enter a direct, seekable HTTPS MP4 or WebM URL you have permission to share. Both browsers must be able to open the source. Use a media file URL instead of a streaming service page.
+4. As B, confirm the private room is absent from discovery and the bare room URL does not grant access. As A, press **Play → Copy invite**. Send B the entire link including the part after `#`. On the version containing migration 0003, newly issued private invitations last 24 hours. Links created before the expiry update need to be copied again. Existing members retain access.
+5. As B, open the link and enable playback if prompted. Confirm both names appear in **People**. Verify late joining, pause, seeking and chat. Only A should control shared playback. Adjust B’s volume and check A’s volume is unchanged.
+6. Disconnect B briefly, reconnect and refresh. Verify state and history return. [Render replaces WebSocket connections during deploys](https://render.com/docs/websocket). The app retries with backoff up to 20 seconds.
+7. Confirm the screen-sharing disabled message when LiveKit is unset. If you want screen sharing, complete step 10 before ending this test.
+8. As A, remove B from **People**. Confirm B cannot reuse the invitation. End the theatre and verify its URL no longer opens the room.
+
+## Step 10 — Optional LiveKit screen sharing
+
+1. Create a [LiveKit Cloud](https://cloud.livekit.io/) account and choose **Build**. Create one project. Skip this entire step to keep URL playback only.
+2. In project settings copy the WebSocket project URL. Open **Keys**, create an API key pair and save the secret when displayed.
+3. In the Render **web service** open **Environment → Edit**. Add three variables.
+
+| Name | Source |
+| --- | --- |
+| `LIVEKIT_URL` | Project URL beginning with `wss://` |
+| `LIVEKIT_API_KEY` | API key |
+| `LIVEKIT_API_SECRET` | Matching private secret |
+
+4. Select **Save and deploy**. Wait for **Live** and reopen the theatre. Django issues [room-scoped tokens](https://docs.livekit.io/frontends/build/authentication/). Never put these secrets in React.
+5. On a supported desktop browser, A selects **Share screen → Choose screen**. Cancel once, retry and choose a permitted tab with audio enabled. B selects **Watch screen**. Confirm picture and supported sound. Stop sharing and check the browser capture indicator disappears. [Audio and capture support vary by browser](https://docs.livekit.io/home/client/tracks/screenshare/).
+6. To disable live mode, remove all three values and redeploy.
+
+## Step 11 — Troubleshoot and update
+
+| Symptom | What to check |
+| --- | --- |
+| First visit takes about a minute | Wait for the free instance to wake, then refresh. |
+| HTTP 400 or invalid host | Copy the exact assigned hostname into ALLOWED_HOSTS and redeploy. |
+| Build cannot find package.json or manage.py | Restore the repository root, Docker runtime and `./Dockerfile`. |
+| Migration or database connection failure | Recopy the complete Neon URI, confirm TLS options and database role permissions, then redeploy. |
+| Chat disconnects or WebSocket fails | Check the internal Redis URL, region, workspace and service availability. Confirm the browser uses WSS on the same hostname. |
+| CSRF rejection | Use one HTTPS hostname, refresh to renew cookies and check proxy headers. Keep CSRF protection enabled. |
+| Several users receive HTTP 429 | Wait for the throttle window. Verify the trusted proxy chain before changing NUM_PROXIES. Set it to 1 only when a single trusted proxy supplies the client address as the last forwarded entry. |
+| Video fails but chat works | Open the source on both devices. Check codecs, byte ranges and native HLS support. |
+| Site still shows old code | Compare the deployed commit with GitHub main. Choose **Manual Deploy → Deploy latest commit** after CI passes. |
+
+For each update, back up the database, review pending migrations, deploy the verified commit and repeat steps 8 and 9. For a custom domain, configure DNS and HTTPS in Render, then add the verified hostname to ALLOWED_HOSTS separated by a comma without spaces. Preserve the original Render hostname. Keep Django behind a trusted TLS proxy that preserves Host, overwrites X-Forwarded-Proto and forwards WebSocket upgrades. Production enables secure cookies and one-year HSTS including subdomains.
+
+## Free plan limits
 
 Reviewed 26 December 2026. Confirm the plan shown in each console before creating anything. Stay on Free or Build, leave payment methods off the test workspace and decline upgrades. If signup requires billing or no free capacity is offered, stop and use local Compose. Free quotas can change.
 
@@ -14,55 +171,6 @@ Reviewed 26 December 2026. Confirm the plan shown in each console before creatin
 | [LiveKit Cloud Build](https://docs.livekit.io/home/cloud/quotas-and-limits/) | 100 concurrent participants, 5,000 WebRTC participant minutes and 50 GB downstream allowance. Free projects share limits. Two users connected for an hour consume 120 participant minutes. Requests can fail at the cap. |
 
 Render also meters builds and outbound bandwidth. Check Billing → Monthly Included Usage. With a payment method, excess usage can incur charges. Without one, bandwidth exhaustion suspends free services and pipeline exhaustion blocks builds for the rest of the month. Avoid unattended pings, duplicate services and automatic deploys on every push. LiveKit and media hosting have separate budgets. URL video traffic goes directly from the source to each viewer. Use an authorized source whose cost and limits you understand.
-
-## 1. Prepare a release
-
-1. Sign up at [GitHub](https://github.com/signup), [Neon](https://console.neon.tech/) and [Render](https://dashboard.render.com/) with email or an available identity provider. Verify email addresses and enable two-factor authentication. Choose free personal workspaces.
-2. Rotate any previously committed secrets and database passwords at their providers. Old revisions can still contain them. Review the local branch, run the [README checks](README.md#verification) and inspect `git status`. Exclude .env, database files and private keys.
-3. When ready to publish, push the verified branch to a repository you control, for example with `git push -u origin development/watch-party`. Wait for the E-Theatre checks workflow to pass. Select this branch in Render or merge it through a reviewed pull request and select the merged branch. Do not deploy an older main branch.
-
-## 2. Create durable PostgreSQL storage
-
-1. In Neon choose New project, Free, a supported PostgreSQL version such as 17 and the region closest to your intended Render region. Choose a project name and create it.
-2. Open **Connect**. Select the correct branch, database and a role with permission to create tables. For this single service turn off connection pooling so migrations use a direct connection. Copy the full PostgreSQL URI including its TLS parameters. See [Neon connection details](https://neon.com/docs/connect/connect-from-any-app).
-3. Store this value privately as DATABASE_URL. Use a dedicated database. An existing deployment should have a verified backup before applying migrations. Never point the test suite at the production database.
-
-## 3. Create the Redis-compatible channel layer
-
-In the Render dashboard choose **New → Key Value**. Pick the Free instance, same workspace and region as the upcoming web service. Leave external access disabled. Enable internal authentication if available. Once ready, copy the internal URL with any required credentials as REDIS_URL. Render documents [internal network requirements](https://render.com/docs/key-value). A local address such as localhost would point to the web container itself.
-
-## 4. Configure the web service
-
-1. Choose **New → Web Service**, connect GitHub and grant access only to the intended repository. Select the release branch, Docker runtime, the same region as Key Value and the **Free** instance. Choose a unique name. Leave the root directory at repository root and use ./Dockerfile. Leave Docker Command and pre-deploy command empty. Set the health check path to /health/. Choose manual deploys to control build usage. See [Render Docker setup](https://render.com/docs/docker).
-2. Add the following server environment variables before the first deploy. Never prefix credentials with VITE_. Generate a fresh SECRET_KEY locally using `openssl rand -hex 48`.
-
-| Variable | Value |
-| --- | --- |
-| PRODUCTION | 1 |
-| DEBUG | 0 |
-| SECRET_KEY | Generated value. Keep stable across deployments. Rotation invalidates sessions and signed invitations. |
-| ALLOWED_HOSTS | Exact assigned hostname such as cinema-example.onrender.com, without scheme, path or spaces. Update if Render adds a suffix. Add verified custom hosts separated by commas. Never use a wildcard. |
-| DATABASE_URL | Full TLS connection URI from Neon |
-| REDIS_URL | Render internal connection URI |
-| NUM_PROXIES | Default 0 uses the direct peer for anonymous throttling. Use 1 only if the trusted edge sets or appends the real client address as the last forwarded entry. Verify your proxy chain to avoid shared limits. |
-| LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET | Leave all three unset unless using step 5. |
-
-3. Create the web service. The multi-stage build runs npm ci and Vite, installs Python dependencies and collects static files. Every startup runs `python manage.py migrate --noinput` before binding Daphne to [0.0.0.0 and Render's PORT](https://render.com/docs/web-services#port-binding). A migration failure prevents startup. Check logs for the rooms migrations and listening port. No persistent disk or separate frontend is required.
-4. Use the assigned HTTPS URL. Confirm /health/ returns JSON with status ok and /auth/me/ returns a null user before login. Health checks confirm the HTTP process. Registration and joining exercise the backing services. A 400 often means ALLOWED_HOSTS differs from the assigned hostname. Correct the environment and restart. Do not turn on DEBUG.
-5. Keep the app behind a proxy that terminates TLS, preserves Host, overwrites X-Forwarded-Proto and forwards WebSocket upgrades. Production trusts that header, sets Secure cookies and sends one-year HSTS including subdomains. Use a dedicated HTTPS hostname. Do not expose Daphne directly to untrusted clients.
-
-## 5. Optional screen sharing
-
-Create a [LiveKit Cloud](https://cloud.livekit.io/) account, choose the free Build plan and create a project. Open project settings, copy its wss:// project URL and create an API key pair under Keys. Save the secret when shown. Put the three values in Render environment settings and redeploy. Keep them out of the frontend, repository and build logs. Each member requests a [room-scoped access token](https://docs.livekit.io/frontends/build/authentication/) from Django. Remove the three values to disable this feature. The URL player remains available.
-
-## 6. Verify two independent users
-
-1. Open the site in separate browser profiles. Register two distinct accounts. Refresh both. Verify login persists, log out of one, then log in again.
-2. Create a public room as A. Search for it as B, join, send chat and leave. End the room as A. Create an invite-only room with an authorized, seekable HTTPS WebM or MP4. Confirm B cannot find it in discovery or join with only the bare room URL.
-3. Start playback as A. Copy the full private invitation including its fragment to B. Confirm late playback alignment, both names in People, two-way chat, pause and seek. B should only have local media controls. Test narrow and wide windows.
-4. Briefly disconnect B's network, then reconnect. Confirm the online indicator, playback and history recover. Refresh. Render [replaces WebSocket connections during deploys](https://render.com/docs/websocket). The app backs off to 20 seconds and restores the latest state. After a cold start allow about a minute, then refresh if the initial request failed.
-5. Without LiveKit, verify the disabled message. With LiveKit, choose Share screen and Choose screen as A. Try cancelling, then share a permitted browser tab with audio enabled. Choose Watch screen as B. Confirm picture and supported sound, stop from the browser indicator and verify capture ends. See [screen sharing support](https://docs.livekit.io/home/client/tracks/screenshare/).
-6. Remove B and check the original link no longer grants that account access. End the theatre. Confirm the URL no longer works. Check usage dashboards and logs without exposing tokens.
 
 ## Releases and recovery
 

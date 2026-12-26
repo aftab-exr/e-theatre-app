@@ -1,6 +1,6 @@
 # E-Theatre
 
-See [DEVELOPMENT.md](DEVELOPMENT.md) for repository cleanup, security, migrations and multi-user testing.
+**[Deploy E-Theatre step by step](DEPLOYMENT.md)** using Render, Neon and optional LiveKit.
 
 Watch an authorized video together in a public or invite-only room. The host selects a source and controls playback. Everyone can chat, adjust local volume and go fullscreen. Screen sharing is optional.
 
@@ -49,4 +49,4 @@ Run from the root in the activated environment. Use disposable local services fo
 sh frontend/tests/run.sh
 ```
 
-The two-browser run needs ffmpeg with libvpx, a free port 8019 and Chromium. Set CHROME_BIN to use an installed Chromium executable. The test generates a short video and intercepts only its media request. Daphne, sessions, room APIs and sockets run locally. For optional WebRTC testing run a local LiveKit server bound to 127.0.0.1 with generated test keys, export LIVEKIT_API_KEY, LIVEKIT_API_SECRET and LIVEKIT_URL=ws://127.0.0.1:7880, then run `LIVE_TEST=1 sh frontend/tests/run.sh`. It substitutes a canvas and oscillator for desktop capture. See [PROGRESS.md](PROGRESS.md) for actual results.
+The two-browser run needs ffmpeg with libvpx, a free port 8019 and Chromium. Set CHROME_BIN to use an installed Chromium executable. The test generates a short video and intercepts only its media request. Daphne, sessions, room APIs and sockets run locally. For optional WebRTC testing run a local LiveKit server bound to 127.0.0.1 with generated test keys, export LIVEKIT_API_KEY, LIVEKIT_API_SECRET and LIVEKIT_URL=ws://127.0.0.1:7880, then run `LIVE_TEST=1 sh frontend/tests/run.sh`. It substitutes a canvas and oscillator for desktop capture.
