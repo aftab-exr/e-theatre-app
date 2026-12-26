@@ -1,0 +1,40 @@
+services:
+  db:
+    image: docker.io/library/postgres:17-alpine
+    environment:
+      POSTGRES_USER: theatre
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Generate a local password in .env}
+    volumes:
+      - theatre-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "theatre"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  cache:
+    image: docker.io/library/redis:7-alpine
+    command: ["redis-server", "--save", ""]
+    healthcheck:
+      test: ["CMD","redis-cli","ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  web:
+    build: .
+    environment:
+      PRODUCTION: "0"
+      SECRET_KEY: ${SECRET_KEY:?Generate a local key in .env}
+      DATABASE_URL: postgresql://theatre:${POSTGRES_PASSWORD}@db:5432/theatre
+      REDIS_URL: redis://cache:6379/0
+      LIVEKIT_URL: ${LIVEKIT_URL:-}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+volumes:
+  theatre-data:
