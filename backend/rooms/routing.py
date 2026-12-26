@@ -1,8 +1,4 @@
-from django.urls import re_path
-from . import consumers
+from django.urls import path
+from .consumers import RoomConsumer
 
-websocket_urlpatterns = [
-    # This regex matches the WebSocket URL
-    # ws/rooms/UNIQUE_ROOM_ID/
-    re_path(r'ws/rooms/(?P<room_id>[\w-]+)/$', consumers.RoomConsumer.as_asgi()),
-]
+websocket_urlpatterns = [path("ws/rooms/<uuid:room_id>/", RoomConsumer.as_asgi())]

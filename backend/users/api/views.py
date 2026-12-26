@@ -1,30 +1,50 @@
-from django.contrib.auth.models import User
-from rest_framework import generics, permissions, status
+from django.contrib.auth import authenticate, login, logout
+from django.http import JsonResponse
+from django.middleware.csrf import get_token
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_protect
+from rest_framework.views import APIView
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
+from .serializers import Credentials, RegisterSerializer
 
-from .serializers import RegisterSerializer
 
-class RegisterAPIView(generics.CreateAPIView):
-    """
-    API endpoint for user registration.
-    POST /auth/register
-    """
-    queryset = User.objects.all()
-    # Allow any user (even unauthenticated) to access this endpoint
-    permission_classes = (permissions.AllowAny,)
-    serializer_class = RegisterSerializer
+def csrf_failure(request, reason=""):
+    return JsonResponse({"detail": "Refresh the page and try again."}, status=403)
 
-    def create(self, request, *args, **kwargs):
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        user = self.perform_create(serializer)
-        headers = self.get_success_headers(serializer.data)
-        
-        return Response(
-            {"message": f"User {user.username} created successfully."}, 
-            status=status.HTTP_201_CREATED, 
-            headers=headers
+
+def profile(user):
+    if user.is_authenticated:
+        return dict(id=user.id, username=user.username, email=user.email)
+
+
+@method_decorator(csrf_protect, name="dispatch")
+class Session(APIView):
+    permission_classes = [AllowAny]
+    throttle_scope = "auth"
+
+    def post(self, request, mode):
+        if mode == "logout":
+            logout(request)
+            return Response({"user": None})
+        form = (RegisterSerializer if mode == "register" else Credentials)(
+            data=request.data
         )
+        form.is_valid(raise_exception=True)
+        user = (
+            form.save()
+            if mode == "register"
+            else authenticate(request, **form.validated_data)
+        )
+        if not user:
+            return Response({"detail": "Invalid username or password."}, status=400)
+        login(request, user)
+        return Response({"user": profile(user)})
 
-    def perform_create(self, serializer):
-        return serializer.save()
+
+class Me(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        get_token(request)
+        return Response({"user": profile(request.user)})

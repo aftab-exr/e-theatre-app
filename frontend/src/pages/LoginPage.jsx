@@ -1,80 +1,71 @@
-import React, { useState, useContext } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
-import { AuthContext } from '../context/AuthContext'; // Import our context
-
-const LoginPage = () => {
-    // Form state
-    const [username, setUsername] = useState('');
-    const [password, setPassword] = useState('');
-
-    // Error and loading state
-    const [error, setError] = useState(null);
-
-    // Get the 'login' function and 'loading' state from our context
-    const { login, loading } = useContext(AuthContext);
-
-    const navigate = useNavigate();
-
-    const handleSubmit = async (e) => {
-        e.preventDefault(); // Stop the form from refreshing the page
-        setError(null);     // Clear any previous errors
-
-        // Call the login function from our AuthContext
-        // This function handles the API call and token storage
-        const success = await login(username, password);
-
-        if (success) {
-            // If login was successful, redirect to the home page
-            navigate('/');
-        } else {
-            // If login failed, show an error
-            setError("Login failed. Please check your username and password.");
-        }
-    };
-
-    return (
-        <div style={{ maxWidth: '400px', margin: '50px auto' }}>
-            <h2>Login</h2>
-            <form onSubmit={handleSubmit}>
-                <div style={{ marginBottom: '10px' }}>
-                    <label>Username</label>
-                    <input
-                        type="text"
-                        name="username"
-                        value={username}
-                        onChange={(e) => setUsername(e.target.value)}
-                        required
-                        style={{ width: '100%' }}
-                    />
-                </div>
-                <div style={{ marginBottom: '10px' }}>
-                    <label>Password</label>
-                    <input
-                        type="password"
-                        name="password"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        required
-                        style={{ width: '100%' }}
-                    />
-                </div>
-
-                {/* Display any errors here */}
-                {error && <p style={{ color: 'red' }}>{error}</p>}
-
-                <button
-                    type="submit"
-                    disabled={loading}
-                    style={{ width: '100%', padding: '10px' }}
-                >
-                    {loading ? 'Logging in...' : 'Login'}
-                </button>
-            </form>
-            <p style={{ marginTop: '10px' }}>
-                Don't have an account? <Link to="/register">Register here</Link>
-            </p>
-        </div>
-    );
-};
-
-export default LoginPage;
+import { useState, useContext } from "react";
+import { Link, Navigate, useLocation } from "react-router-dom";
+import { AuthContext } from "../context/session";
+import { api } from "../api";
+export default function LoginPage({ register = false }) {
+  const { user, setUser } = useContext(AuthContext);
+  const { state } = useLocation();
+  const [error, setError] = useState(""),
+    [busy, setBusy] = useState(false);
+  if (user) return <Navigate replace to={state?.from || "/"} />;
+  async function submit(e) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      setUser(
+        (
+          await api(
+            register ? "/auth/register/" : "/auth/login/",
+            Object.fromEntries(new FormData(e.target)),
+          )
+        ).user,
+      );
+    } catch (e) {
+      setError(e.message);
+      setBusy(false);
+    }
+  }
+  return (
+    <form className="panel narrow stack" onSubmit={submit}>
+      <b>ADMIT ONE ✳</b>
+      <h1>{register ? "Sign up" : "Log in"}</h1>
+      <label>
+        Username
+        <input name="username" required autoComplete="username" />
+      </label>
+      {register && (
+        <label>
+          Email
+          <input name="email" type="email" required autoComplete="email" />
+        </label>
+      )}
+      <label>
+        Password
+        <input
+          type="password"
+          name="password"
+          required
+          autoComplete={register ? "new-password" : "current-password"}
+        />
+      </label>
+      {register && (
+        <label>
+          Confirm password
+          <input
+            type="password"
+            name="password2"
+            autoComplete="new-password"
+            required
+          />
+        </label>
+      )}
+      {error && <p role="alert">{error}</p>}
+      <button disabled={busy}>
+        {register ? "Create account" : "Enter theatre"}
+      </button>
+      <Link state={state} to={register ? "/login" : "/register"}>
+        {register ? "Already a member? Log in" : "Create an account"}
+      </Link>
+    </form>
+  );
+}

@@ -1,46 +1,49 @@
-import React, { useContext } from 'react';
-import { Link } from 'react-router-dom';
-import { AuthContext } from '../context/AuthContext';
+import { useContext, useState } from "react";
+import { Link } from "react-router-dom";
+import { AuthContext } from "../context/session";
+import CreateRoomForm from "../components/CreateRoomForm";
+import RoomList from "../components/RoomList";
 
-// 1. Import our new components
-import CreateRoomForm from '../components/CreateRoomForm';
-import RoomList from '../components/RoomList';
-
-const HomePage = () => {
-    const { user, logout } = useContext(AuthContext);
-
+export default function HomePage() {
+  const { user } = useContext(AuthContext);
+  const [dialog, setDialog] = useState("");
+  if (!user)
     return (
-        <div style={{ maxWidth: '800px', margin: '50px auto' }}>
-            <h1>Welcome to the E-Theatre!</h1>
-
-            {user ? (
-                // --- LOGGED-IN VIEW ---
-                <div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <h3>Hello, {user.username}!</h3>
-                        <button onClick={logout}>Logout</button>
-                    </div>
-
-                    <hr style={{ margin: '20px 0' }} />
-
-                    {/* 2. Add our new components */}
-                    <CreateRoomForm />
-                    <RoomList />
-                </div>
-            ) : (
-                // --- LOGGED-OUT VIEW ---
-                <div>
-                    <p>Please log in or register to join a theatre.</p>
-                    <Link to="/login" style={{ marginRight: '10px' }}>
-                        <button>Login</button>
-                    </Link>
-                    <Link to="/register">
-                        <button>Register</button>
-                    </Link>
-                </div>
-            )}
+      <section className="hero">
+        <div>
+          <b className="tag">ONLINE CINEMA CLUB</b>
+          <h1>
+            Movie night.
+            <br />
+            <em>In sync.</em>
+          </h1>
+          <p>
+            Start a theatre, send an invite and watch together. One host runs
+            the show. Everyone gets a front row seat.
+          </p>
+          <Link className="btn" to="/register">
+            Get your ticket ↗
+          </Link>
         </div>
+        <div className="poster" aria-hidden="true">
+          <span>★</span>
+          <div className="reel">▶</div>
+          <strong>ADMIT TWO</strong>
+          <i>✳</i>
+        </div>
+      </section>
     );
-};
-
-export default HomePage;
+  return (
+    <>
+      <div className="row">
+        <h1>Theatres</h1>
+        <button onClick={() => setDialog("Create")}>+ Create theatre</button>
+        <button className="alt" onClick={() => setDialog("Join")}>
+          Join by link
+        </button>
+      </div>
+      {dialog && <CreateRoomForm mode={dialog} close={() => setDialog("")} />}
+      <RoomList />
+    </>
+  );
+}

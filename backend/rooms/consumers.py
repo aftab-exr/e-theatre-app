@@ -1,136 +1,163 @@
 import json
-from channels.generic.websocket import AsyncJsonWebsocketConsumer
-from channels.db import database_sync_to_async
-from django.contrib.auth.models import User
-from .models import Room
+import time
+from datetime import timedelta
+from asgiref.sync import async_to_sync
+from channels.generic.websocket import WebsocketConsumer
+from django.contrib.sessions.backends.db import SessionStore
+from django.core.cache import cache
+from django.db import transaction
+from django.utils import timezone
+from .models import Room, Message, Presence
 
-class RoomConsumer(AsyncJsonWebsocketConsumer):
-    """
-    Handles WebSocket connections for a single Room.
-    """
 
-    async def connect(self):
-        """
-        Called when a user tries to connect via WebSocket.
-        """
-        # Get the room ID from the URL
-        # The URL will be ws/rooms/[room_id]/
-        self.room_id = self.scope['url_route']['kwargs']['room_id']
-        self.room_group_name = f'room_{self.room_id}'
-        self.user = self.scope['user']
+def limited(key, count, seconds):
+    key = f"{key}:{int(time.time()) // seconds}"
+    cache.add(key, 0, seconds + 1)
+    return cache.incr(key) > count
 
-        # A user must be authenticated to connect
-        if not self.user.is_authenticated:
-            print("User is not authenticated. Closing connection.")
-            await self.close()
+
+def state(room):
+    return dict(
+        type="state",
+        src=room.current_video_url,
+        playing=room.playback_state == "playing",
+        position=room.current_timestamp,
+        updated=room.updated.timestamp(),
+        now=time.time(),
+    )
+
+
+def message(row):
+    return dict(
+        type="chat",
+        id=row.pk,
+        username=row.author.username,
+        text=row.body,
+        sent=row.sent.isoformat(),
+    )
+
+
+class RoomConsumer(WebsocketConsumer):
+    def connect(self):
+        self.user = self.scope["user"]
+        self.pk = self.scope["url_route"]["kwargs"]["room_id"]
+        self.group = f"room.{self.pk}"
+        if not self.user.is_authenticated or not self.authorized():
+            self.close()
             return
-            
-        # Check if the user is a member of this room
-        if not await self.is_user_member():
-            print(f"User {self.user} is not a member of room {self.room_id}. Closing.")
-            await self.close()
-            return
+        self.accept()
+        async_to_sync(self.channel_layer.group_add)(self.group, self.channel_name)
+        self.touch()
+        rows = (
+            Message.objects.filter(room_id=self.pk)
+            .select_related("author")
+            .order_by("-id")[:100]
+        )
+        self.emit(
+            dict(type="history", items=list(reversed([message(row) for row in rows])))
+        )
+        self.emit(state(Room.objects.get(pk=self.pk)))
+        self.presence()
 
-        # Join the room's channel group
-        await self.channel_layer.group_add(
-            self.room_group_name,
-            self.channel_name
+    def authorized(self):
+        session = SessionStore(session_key=self.scope["session"].session_key)
+        return (
+            session.get("_auth_user_id") == str(self.user.pk)
+            and Room.objects.filter(pk=self.pk, members=self.user).exists()
         )
 
-        # Accept the WebSocket connection
-        await self.accept()
-        print(f"User {self.user} connected to room {self.room_id}")
-
-    async def disconnect(self, close_code):
-        """
-        Called when the WebSocket connection is closed.
-        """
-        await self.channel_layer.group_discard(
-            self.room_group_name,
-            self.channel_name
+    def touch(self):
+        Presence.objects.update_or_create(
+            channel=self.channel_name, defaults=dict(room_id=self.pk, user=self.user)
         )
-        print(f"User {self.user} disconnected from room {self.room_id}")
+        Presence.objects.filter(
+            seen__lt=timezone.now() - timedelta(seconds=65)
+        ).delete()
 
+    def presence(self, local=False):
+        users = (
+            Presence.objects.filter(room_id=self.pk)
+            .values("user_id", "user__username")
+            .distinct()
+        )
+        send = self.emit if local else self.broadcast
+        send(dict(type="presence", users=list(users)))
 
-    async def receive_json(self, content):
-        """
-        Called when a message is received from the WebSocket.
-        'content' is automatically parsed from JSON.
-        """
-        msg_type = content.get('type')
-        
-        # --- Permission Check ---
-        # We must check if the user is the host before accepting
-        # playback commands (play, pause, seek).
-        is_host = await self.is_user_host()
-        
-        if msg_type in ['play', 'pause', 'seek'] and not is_host:
-            # Send an error message back to *only* this user
-            await self.send_json({
-                'type': 'error',
-                'message': 'You are not the host, you cannot control playback.'
-            })
-            return
+    def disconnect(self, code):
+        async_to_sync(self.channel_layer.group_discard)(self.group, self.channel_name)
+        if Presence.objects.filter(channel=self.channel_name).delete()[0]:
+            self.presence()
 
-        # --- Database Update (Optional but good) ---
-        # If this is a state-changing command, update the DB model
-        if msg_type == 'play':
-            await self.update_room_state('playing')
-        elif msg_type == 'pause':
-            await self.update_room_state('paused')
-        elif msg_type == 'seek':
-            await self.update_room_timestamp(content.get('time', 0.0))
+    def emit(self, payload):
+        self.send(text_data=json.dumps(payload))
 
-        # --- Broadcast ---
-        # Send the message to everyone else in the room's group.
-        await self.channel_layer.group_send(
-            self.room_group_name,
-            {
-                'type': 'broadcast_message', # This calls the broadcast_message method below
-                'payload': content,
-                'sender_channel_name': self.channel_name # To avoid echo
-            }
+    def broadcast(self, payload):
+        async_to_sync(self.channel_layer.group_send)(
+            self.group, dict(type="deliver", payload=payload)
         )
 
-    # --- Group Send Handlers ---
+    def deliver(self, event):
+        payload = event["payload"]
+        if payload["type"] == "closed" or not self.authorized():
+            return self.close(4403)
+        if payload["type"] == "removed" and payload["user"] == self.user.pk:
+            return self.close(4403)
+        if payload["type"] != "removed":
+            self.emit(payload)
 
-    async def broadcast_message(self, event):
-        """
-        This method is called when a message is sent to the group.
-        It sends the message payload to this specific client (WebSocket).
-        """
-        payload = event['payload']
-        
-        # Don't send the message back to the original sender
-        # (The React app can handle this, but it's good practice)
-        if event['sender_channel_name'] != self.channel_name:
-            await self.send_json(payload)
-
-
-    # --- Async Database Helpers ---
-    # We use @database_sync_to_async to safely access the
-    # Django ORM from an async consumer.
-
-    @database_sync_to_async
-    def is_user_member(self):
+    def receive(self, text_data=None, bytes_data=None):
+        if limited(f"events:{self.user.pk}", 60, 10):
+            return self.close(4429)
+        if not self.authorized():
+            return self.close(4403)
         try:
-            room = Room.objects.get(id=self.room_id)
-            return self.user in room.members.all()
-        except Room.DoesNotExist:
-            return False
-
-    @database_sync_to_async
-    def is_user_host(self):
-        try:
-            room = Room.objects.get(id=self.room_id)
-            return room.host == self.user
-        except Room.DoesNotExist:
-            return False
-
-    @database_sync_to_async
-    def update_room_state(self, state):
-        Room.objects.filter(id=self.room_id).update(playback_state=state)
-
-    @database_sync_to_async
-    def update_room_timestamp(self, time):
-        Room.objects.filter(id=self.room_id).update(current_timestamp=time)
+            data = (
+                json.loads(text_data) if text_data and len(text_data) <= 4096 else None
+            )
+        except (ValueError, RecursionError):
+            data = None
+        kind = data.get("type") if isinstance(data, dict) else None
+        if kind == "ping":
+            async_to_sync(self.channel_layer.group_add)(self.group, self.channel_name)
+            self.touch()
+            self.emit(state(Room.objects.get(pk=self.pk)))
+            self.presence(local=True)
+            return
+        if kind == "chat":
+            body = data.get("text")
+            if limited(f"chat:{self.user.pk}", 8, 10):
+                return self.emit(
+                    dict(type="error", message="Slow down and try again shortly.")
+                )
+            if (
+                isinstance(body, str)
+                and 0 < len(body) <= 500
+                and body.strip()
+                and "\x00" not in body
+            ):
+                try:
+                    body.encode()
+                except UnicodeError:
+                    return self.close(4400)
+                row = Message.objects.create(
+                    room_id=self.pk, author=self.user, body=body.strip()
+                )
+                old = Message.objects.filter(room_id=self.pk).order_by("-id")
+                old.filter(pk__in=list(old.values_list("pk", flat=True)[100:])).delete()
+                return self.broadcast(message(row))
+        if kind in ("play", "pause", "seek"):
+            position = data.get("position")
+            if type(position) in (float, int) and 0 <= position <= 604800:
+                with transaction.atomic():
+                    room = Room.objects.select_for_update().get(pk=self.pk)
+                    if room.host_id != self.user.pk:
+                        return self.emit(dict(type="error", message="Host only."))
+                    if kind != "seek":
+                        room.playback_state = "playing" if kind == "play" else "paused"
+                    room.current_timestamp = position
+                    room.updated = timezone.now()
+                    room.save(
+                        update_fields=["playback_state", "current_timestamp", "updated"]
+                    )
+                return self.broadcast(state(room))
+        self.emit(dict(type="error", message="Invalid room command."))

@@ -1,194 +1,313 @@
-import React, { useState, useEffect, useContext } from 'react';
-import { useParams, useNavigate } from 'react-router-dom'; // Import useNavigate
-import useWebSocket from 'react-use-websocket';
-import axios from 'axios';
-import { AuthContext } from '../context/AuthContext';
+import { useEffect, useRef, useState, useContext } from "react";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import { AuthContext } from "../context/session";
+import { api } from "../api";
+import Player from "../components/Player";
+import Live from "../components/Live";
 
-// --- API and WebSocket Base URLs ---
-const API_BASE_URL = 'http://localhost:8000';
-const WS_BASE_URL = 'ws://localhost:8000';
-
-const RoomPage = () => {
-    const { roomId } = useParams(); // Get room ID from URL (e.g., /rooms/abc-123)
-    const { user } = useContext(AuthContext); // Get our logged-in user
-    const navigate = useNavigate();
-
-    // --- State ---
-    const [room, setRoom] = useState(null);
-    const [mediaToken, setMediaToken] = useState(null);
-    const [chatMessages, setChatMessages] = useState([]);
-    const [chatInput, setChatInput] = useState("");
-
-    // --- WebSocket Connection ---
-    // This hook manages the entire WebSocket lifecycle for us.
-    // It's authenticated automatically by the http-only
-    // session cookie our backend set on login.
-    const { sendJsonMessage, lastJsonMessage } = useWebSocket(
-        `${WS_BASE_URL}/ws/rooms/${roomId}/`,
-        {
-            onOpen: () => console.log('WebSocket connected'),
-            onClose: () => console.log('WebSocket disconnected'),
-            // We'll handle errors in the message handler
-        }
-    );
-
-    // --- Data Fetching Effect (Get Room Details) ---
-    useEffect(() => {
-        // Fetch the room details when the component mounts
-        const fetchRoomDetails = async () => {
-            try {
-                // Auth token is already in axios defaults from AuthContext
-                const response = await axios.get(`${API_BASE_URL}/api/rooms/${roomId}/`);
-                setRoom(response.data);
-
-                // Now get the media token to join the stream
-                const tokenResponse = await axios.get(`${API_BASE_URL}/api/rooms/${roomId}/join-stream/`);
-                setMediaToken(tokenResponse.data.media_token);
-
-                // TODO: Use this 'media_token' to connect to
-                // your LiveKit/Agora/Mediasoup media server.
-                console.log("Media Server Token:", tokenResponse.data.media_token);
-
-            } catch (error) {
-                // This could be a 404 (room not found) or
-                // 403 (not a member, though our API doesn't check this yet)
-                console.error("Error fetching room details:", error);
-                alert("Could not load room. You may not be a member.");
-                navigate('/'); // Go back home
-            }
-        };
-
-        fetchRoomDetails();
-    }, [roomId, navigate]); // Re-run if room ID changes
-
-    // --- WebSocket Message Handling Effect (The "Sync") ---
-    // This effect runs every time a new message comes from the server
-
-    useEffect(() => {
-        if (lastJsonMessage) {
-            // This is our 'switch' statement from the design
-            const data = lastJsonMessage;
-
-            switch (data.type) {
-                case 'play':
-                    console.log("Received 'play' command");
-                    // TODO: Find your video player element and call videoPlayer.play();
-                    alert("COMMAND: PLAY"); // Placeholder for now
-                    break;
-                case 'pause':
-                    console.log("Received 'pause' command");
-                    // TODO: videoPlayer.pause();
-                    alert("COMMAND: PAUSE"); // Placeholder for now
-                    break;
-                case 'seek':
-                    console.log(`Received 'seek' command to ${data.time}`);
-                    // TODO: videoPlayer.currentTime = data.time;
-                    alert(`COMMAND: SEEK TO ${data.time}`); // Placeholder
-                    break;
-                case 'chat':
-                    console.log(`Received chat: ${data.message}`);
-                    // Add the new message to our chat history
-                    setChatMessages((prev) => [...prev, data.message]);
-                    break;
-                case 'error':
-                    // This is for errors sent *by our Consumer*
-                    console.error("Server-side WebSocket error:", data.message);
-                    alert(data.message); // Show error to user
-                    break;
-                default:
-                    console.warn("Received unknown message type:", data.type);
-            }
-        }
-    }, [lastJsonMessage]); // Re-run whenever a new message arrives
-
-    // --- Host Control Handlers ---
-    // These functions are only used by the host
-    const handlePlay = () => {
-        console.log("Sending 'play' command");
-        sendJsonMessage({ type: 'play' });
-    };
-
-    const handlePause = () => {
-        console.log("Sending 'pause' command");
-        sendJsonMessage({ type: 'pause' });
-    };
-
-    const handleSeek = () => {
-        // Example: Seek to 30 seconds
-        const time = 30.0;
-        console.log(`Sending 'seek' command to ${time}`);
-        sendJsonMessage({ type: 'seek', time: time });
-    };
-
-    // --- Chat Handler (Anyone) ---
-    const handleSendChat = (e) => {
-        e.preventDefault();
-        if (chatInput.trim() === "") return;
-
-        console.log(`Sending chat: ${chatInput}`);
-        sendJsonMessage({
-            type: 'chat',
-            message: chatInput
+export default function RoomPage() {
+  const { id } = useParams(),
+    path = "/api/rooms/" + id + "/",
+    go = useNavigate();
+  const { user, notify } = useContext(AuthContext);
+  const [room, setRoom] = useState(),
+    [status, setStatus] = useState("Joining…"),
+    [state, setState] = useState(),
+    [messages, setMessages] = useState([]),
+    [people, setPeople] = useState([]),
+    [live, setLive] = useState(false),
+    [peopleTab, setTab] = useState(false);
+  const socket = useRef(),
+    log = useRef();
+  useEffect(() => {
+    let disposed = false,
+      timer,
+      pulse,
+      attempt = 0;
+    async function join() {
+      try {
+        if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))
+          throw Error("Invalid invitation.");
+        const data = await api(path + "join/", {
+          invite: location.hash.slice(1),
         });
-        setChatInput(""); // Clear input box
-    };
-
-    // --- Render Logic ---
-    if (!room || !user) {
-        return <div>Loading room...</div>;
+        if (disposed) return;
+        setRoom(data);
+        connect();
+      } catch (e) {
+        if (!disposed) setStatus(e.message);
+      }
     }
-
-    // Check if the currently logged-in user is the host
-    const isHost = room.host.username === user.username;
-
+    function connect() {
+      const ws = new WebSocket(
+        (location.protocol === "https:" ? "wss://" : "ws://") +
+          location.host +
+          "/ws/rooms/" +
+          id +
+          "/",
+      );
+      socket.current = ws;
+      let last = Date.now();
+      ws.onopen = () => {
+        if (disposed) return ws.close();
+        setStatus("Online");
+        attempt = 0;
+        pulse = setInterval(() => {
+          if (Date.now() - last > 52000) ws.close();
+          else if (ws.readyState === 1)
+            ws.send(JSON.stringify({ type: "ping" }));
+        }, 20000);
+      };
+      ws.onmessage = (e) => {
+        last = Date.now();
+        const d = JSON.parse(e.data);
+        switch (d.type) {
+          case "state":
+            setRoom(
+              (current) => current && { ...current, current_video_url: d.src },
+            );
+            setState((current) =>
+              current?.updated > d.updated
+                ? current
+                : { ...d, received: performance.now() },
+            );
+            break;
+          case "presence":
+            setPeople(d.users);
+            break;
+          case "history":
+            setMessages(d.items);
+            break;
+          case "chat":
+            setMessages((rows) =>
+              rows.some((m) => m.id === d.id) ? rows : [...rows, d].slice(-100),
+            );
+            break;
+          case "reload":
+            location.reload();
+            break;
+          case "error":
+            notify(d.message);
+        }
+      };
+      ws.onclose = (e) => {
+        clearInterval(pulse);
+        if (disposed) return;
+        if (e.code === 4403) {
+          setRoom(null);
+          setStatus("The theatre closed or access ended.");
+          return;
+        }
+        setStatus("Reconnecting…");
+        timer = setTimeout(connect, Math.min(20000, 700 * 2 ** attempt++));
+        if (attempt % 3 === 0)
+          api(path).catch((error) => {
+            if (!disposed && [403, 404].includes(error.status)) {
+              clearTimeout(timer);
+              setRoom(null);
+              setStatus("Room unavailable. Refresh to retry.");
+            }
+          });
+      };
+    }
+    join();
+    return () => {
+      disposed = true;
+      clearInterval(pulse);
+      clearTimeout(timer);
+      socket.current?.close();
+    };
+  }, [id, path, notify]);
+  useEffect(() => {
+    if (log.current) log.current.scrollTop = log.current.scrollHeight;
+  }, [messages, peopleTab]);
+  function send(data) {
+    if (socket.current?.readyState !== 1) {
+      notify("Waiting for connection.");
+      return false;
+    }
+    socket.current.send(JSON.stringify(data));
+    return true;
+  }
+  if (!room)
     return (
-        <div style={{ display: 'flex', height: '100vh' }}>
-            {/* Main Content: Video and Controls */}
-            <div style={{ flex: 3, padding: '20px', display: 'flex', flexDirection: 'column' }}>
-                <h2>{room.name}</h2>
-                <p>Host: {room.host.username} {isHost ? "(You)" : ""}</p>
-                <p>Room ID: {room.id}</p>
-
-                {/* This is a placeholder for your Media Server's video player */}
-                <div style={{ backgroundColor: '#000', color: '#fff', flexGrow: 1, width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                    <p>Video Player (Stream Token: {mediaToken ? "Loaded" : "..."})</p>
-                </div>
-
-                {/* Host-only controls */}
-                {isHost && (
-                    <div style={{ padding: '10px', border: '1px solid blue', marginTop: '10px' }}>
-                        <h3>Host Controls</h3>
-                        <button onClick={handlePlay}>Play</button>
-                        <button onClick={handlePause}>Pause</button>
-                        <button onClick={handleSeek}>Seek to 30s</button>
-                    </div>
-                )}
-            </div>
-
-            {/* Side Content: Chat */}
-            <div style={{ flex: 1, borderLeft: '1px solid #ccc', padding: '20px', display: 'flex', flexDirection: 'column' }}>
-                <h3>Live Chat</h3>
-                <div style={{ flexGrow: 1, height: '70vh', overflowY: 'scroll', border: '1px solid #eee', marginBottom: '10px', padding: '5px' }}>
-                    {chatMessages.map((msg, index) => (
-                        <div key={index}>
-                            {/* In a real app, the server would send who said it */}
-                            <strong>User: </strong>{msg}
-                        </div>
-                    ))}
-                </div>
-                <form onSubmit={handleSendChat}>
-                    <input
-                        type="text"
-                        value={chatInput}
-                        onChange={(e) => setChatInput(e.target.value)}
-                        placeholder="Type a message..."
-                        style={{ width: '80%' }}
-                    />
-                    <button type="submit" style={{ width: '20%' }}>Send</button>
-                </form>
-            </div>
-        </div>
+      <section className="panel">
+        <h2>{status}</h2>
+        <Link to="/">Back to lobby</Link>
+      </section>
     );
-};
-
-export default RoomPage;
+  const host = room.host === user.id;
+  async function leave() {
+    if (
+      !confirm(
+        host
+          ? "End this party and delete its chat for everyone?"
+          : "Leave this theatre?",
+      )
+    )
+      return;
+    try {
+      await (host ? api(path, null, "DELETE") : api(path + "leave/", {}));
+      go("/");
+    } catch (e) {
+      notify(e.message);
+    }
+  }
+  async function copy() {
+    const url =
+      location.origin + "/rooms/" + id + (room.invite ? "#" + room.invite : "");
+    try {
+      await navigator.clipboard.writeText(url);
+      notify("Invitation copied");
+    } catch {
+      prompt("Copy invitation", url);
+    }
+  }
+  return (
+    <>
+      <div className="row">
+        <h2>{room.name}</h2>
+        <span className="tag">{status}</span>
+        <span>Host · {room.host_name}</span>
+        {(!room.private || host) && <button onClick={copy}>Copy invite</button>}
+        <button className="alt" onClick={leave}>
+          {host ? "End theatre" : "Leave"}
+        </button>
+      </div>
+      <div className="theatre">
+        <section className="stack">
+          {!live && (
+            <Player
+              key={room.current_video_url}
+              src={room.current_video_url}
+              state={state}
+              host={host}
+              send={send}
+            />
+          )}
+          {host && !live && (
+            <details>
+              <summary>Change video</summary>
+              <form
+                className="row"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  api(
+                    path,
+                    { current_video_url: e.target.url.value },
+                    "PATCH",
+                  ).catch((e) => notify(e.message));
+                }}
+              >
+                <input
+                  aria-label="Video URL"
+                  name="url"
+                  type="url"
+                  required
+                  placeholder="Authorized HTTPS MP4, WebM or HLS"
+                />
+                <button>Load video</button>
+              </form>
+            </details>
+          )}
+          <Live
+            path={path}
+            enabled={room.live}
+            hostId={room.host}
+            host={host}
+            active={live}
+            setActive={(v) => {
+              if (v && host && state?.playing)
+                send({
+                  type: "pause",
+                  position: Math.min(
+                    604800,
+                    state.position +
+                      state.now -
+                      state.updated +
+                      (performance.now() - state.received) / 1000,
+                  ),
+                });
+              setLive(v);
+            }}
+            notify={notify}
+          />
+          {!people.some((p) => p.user_id === room.host) && (
+            <p>
+              Host offline. Playback follows the last saved state until they
+              return.
+            </p>
+          )}
+        </section>
+        <section className="panel chat">
+          <div className="row">
+            <button aria-pressed={!peopleTab} onClick={() => setTab(false)}>
+              Chat
+            </button>
+            <button aria-pressed={peopleTab} onClick={() => setTab(true)}>
+              People ({people.length})
+            </button>
+          </div>
+          {peopleTab ? (
+            <div className="scroll">
+              {people.map((p) => (
+                <p key={p.user_id}>
+                  {p.user__username}{" "}
+                  {p.user_id === room.host
+                    ? "· Host"
+                    : host && (
+                        <button
+                          onClick={() =>
+                            confirm("Remove and block this participant?") &&
+                            api(path + "remove/", { user: p.user_id }).catch(
+                              (e) => notify(e.message),
+                            )
+                          }
+                        >
+                          Remove
+                        </button>
+                      )}
+                </p>
+              ))}
+            </div>
+          ) : (
+            <>
+              <div role="log" className="scroll" ref={log}>
+                {!messages.length && <p>Start the conversation.</p>}
+                {messages.map((m) => (
+                  <p key={m.id}>
+                    <b>{m.username}</b>{" "}
+                    <small>{new Date(m.sent).toLocaleTimeString()}</small>
+                    <br />
+                    {m.text}
+                  </p>
+                ))}
+              </div>
+              <form
+                className="row"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const input = e.target.message;
+                  if (
+                    input.value.trim() &&
+                    send({ type: "chat", text: input.value })
+                  )
+                    input.value = "";
+                }}
+              >
+                <input
+                  aria-label="Message"
+                  name="message"
+                  maxLength="500"
+                  required
+                  placeholder="Say something…"
+                />
+                <button>Send</button>
+              </form>
+            </>
+          )}
+        </section>
+      </div>
+    </>
+  );
+}
