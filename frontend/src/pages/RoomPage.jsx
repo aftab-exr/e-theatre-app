@@ -154,11 +154,19 @@ export default function RoomPage() {
     }
   }
   async function copy() {
-    const url =
-      location.origin + "/rooms/" + id + (room.invite ? "#" + room.invite : "");
+    let url = location.origin + "/rooms/" + id;
+    if (room.private) {
+      try {
+        const { invite } = await api(path + "join/", {});
+        url += "#" + invite;
+      } catch (error) {
+        notify(error.message);
+        return;
+      }
+    }
     try {
       await navigator.clipboard.writeText(url);
-      notify("Invitation copied");
+      notify(room.private ? "Invitation copied · Valid for 24 hours" : "Invitation copied");
     } catch {
       prompt("Copy invitation", url);
     }

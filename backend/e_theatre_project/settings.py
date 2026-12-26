@@ -64,7 +64,12 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
     "DEFAULT_THROTTLE_CLASSES": ["rest_framework.throttling.ScopedRateThrottle"],
-    "DEFAULT_THROTTLE_RATES": {"auth": "12/min", "create": "10/min", "media": "20/min"},
+    "DEFAULT_THROTTLE_RATES": {
+        "auth": "12/min",
+        "create": "10/min",
+        "media": "20/min",
+        "join": "30/min",
+    },
     "NUM_PROXIES": int(os.getenv("NUM_PROXIES", "0")),
 }
 CSRF_FAILURE_VIEW = "users.api.views.csrf_failure"

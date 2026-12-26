@@ -21,3 +21,9 @@ frontend/test-results
 frontend/playwright-report
 **/*.pem
 **/*.key
+**/*.p12
+**/*.pfx
+**/*.dump
+**/*.sql.gz
+**/.secrets
+**/*.har

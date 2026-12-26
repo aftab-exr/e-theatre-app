@@ -1,4 +1,6 @@
 import asyncio
+from unittest.mock import patch
+import time
 import jwt
 from django.contrib.sessions.models import Session
 from channels.testing import WebsocketCommunicator
@@ -56,6 +58,11 @@ class Access(TestCase):
         path = base + room["id"] + "/"
         self.assertEqual(guest.get(base).json(), [])
         self.assertEqual(guest.post(path + "join/").status_code, 403)
+        with patch("django.core.signing.time.time", return_value=time.time() - 86410):
+            expired = host.post(path + "join/").json()["invite"]
+        self.assertEqual(
+            guest.post(path + "join/", {"invite": expired}).status_code, 403
+        )
         token = host.post(path + "join/").json()["invite"]
         self.assertEqual(
             guest.post(path + "join/", dict(invite=token)).status_code, 200
@@ -90,6 +97,49 @@ class Sockets(TransactionTestCase):
             self.cookies.append(
                 b"sessionid=" + client.cookies["sessionid"].value.encode()
             )
+
+    def test_multiple_viewers(self):
+        room = Room.objects.get()
+        for i in range(4):
+            viewer = User.objects.create_user(f"viewer{i}")
+            room.members.add(viewer)
+            client = APIClient()
+            client.force_login(viewer)
+            self.cookies.append(
+                b"sessionid=" + client.cookies["sessionid"].value.encode()
+            )
+        asyncio.run(self.watch_together())
+
+    async def watch_together(self):
+        clients = []
+
+        async def read(client, kind):
+            while True:
+                data = await client.receive_json_from(timeout=5)
+                if data["type"] == kind:
+                    return data
+
+        for cookie in [*self.cookies, self.cookies[-1]]:
+            client = WebsocketCommunicator(
+                application,
+                self.path,
+                headers=[(b"origin", b"http://localhost"), (b"cookie", cookie)],
+            )
+            self.assertTrue((await client.connect(timeout=5))[0])
+            clients.append(client)
+            await read(client, "state")
+            users = (await read(client, "presence"))["users"]
+        self.assertEqual(len(users), 6)
+        await clients[-1].disconnect()
+        clients.pop()
+        await clients[0].send_json_to({"type": "seek", "position": 19})
+        for client in clients:
+            self.assertEqual((await read(client, "state"))["position"], 19)
+        await clients[-1].send_json_to({"type": "chat", "text": "Still here"})
+        for client in clients:
+            self.assertEqual((await read(client, "chat"))["username"], "viewer3")
+        for client in clients:
+            await client.disconnect()
 
     def test_sync(self):
 

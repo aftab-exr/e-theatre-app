@@ -1,5 +1,7 @@
 # E-Theatre
 
+See [DEVELOPMENT.md](DEVELOPMENT.md) for repository cleanup, security, migrations and multi-user testing.
+
 Watch an authorized video together in a public or invite-only room. The host selects a source and controls playback. Everyone can chat, adjust local volume and go fullscreen. Screen sharing is optional.
 
 ## Run on Fedora
@@ -24,7 +26,7 @@ For PostgreSQL and Redis locally, put unique hex values for SECRET_KEY and POSTG
 
 ## Host a screening
 
-1. Register and create a theatre. Select invite-only to hide it from discovery. A private link grants membership to anyone signed in with the link. Treat it as a secret. A removed account cannot rejoin.
+1. Register and create a theatre. Select invite-only to hide it from discovery. A private link grants membership for new arrivals during its 24-hour validity. Existing members retain access after expiry. Treat it as a secret. A removed account cannot rejoin.
 2. Enter a direct HTTPS URL ending in .mp4, .webm or .m3u8. Use finite, seekable media with a compatible codec, MIME type and byte-range support. Native HLS support varies by browser. Media loads directly from the source, which sees viewer requests. Use only content you have permission to share. Everyone in the theatre can see the URL. Never include credentials.
 3. Copy the invitation. Guests can open it or use Join by link. A browser may ask a viewer to enable playback. Chat retains the most recent 100 messages. Search returns up to 100 recent matches.
 4. If configured, choose Share screen, then Choose screen. Guests click Watch screen. Audio support depends on browser, operating system and selected surface. Stop live mode to return to URL playback.

@@ -24,7 +24,7 @@ def notify(room, kind, **data):
 
 
 def invite(room):
-    return signing.Signer(salt="invite").sign(str(room.pk))
+    return signing.TimestampSigner(salt="invite").sign(str(room.pk))
 
 
 class RoomViewSet(viewsets.ModelViewSet):
@@ -33,7 +33,11 @@ class RoomViewSet(viewsets.ModelViewSet):
     http_method_names = ["get", "post", "patch", "delete", "head", "options"]
 
     def get_throttles(self):
-        self.throttle_scope = {"create": "create", "media": "media"}.get(self.action)
+        self.throttle_scope = {
+            "create": "create",
+            "media": "media",
+            "join": "join",
+        }.get(self.action)
         return super().get_throttles()
 
     def get_queryset(self):
@@ -91,10 +95,25 @@ class RoomViewSet(viewsets.ModelViewSet):
         if room.blocked.filter(pk=request.user.pk).exists():
             raise PermissionDenied("You were removed from this theatre.")
         if room.private and not room.members.filter(pk=request.user.pk).exists():
-            if not isinstance(request.data, dict) or request.data.get(
-                "invite"
-            ) != invite(room):
-                raise PermissionDenied("A private invitation is required.")
+            token = (
+                request.data.get("invite") if isinstance(request.data, dict) else None
+            )
+            try:
+                if (
+                    not isinstance(token, str)
+                    or len(token) > 160
+                    or not token.isascii()
+                ):
+                    raise signing.BadSignature()
+                signed_id = signing.TimestampSigner(salt="invite").unsign(
+                    token, max_age=86400
+                )
+                if signed_id != str(room.pk):
+                    raise signing.BadSignature()
+            except signing.BadSignature:
+                raise PermissionDenied(
+                    "Request a fresh private invitation from the host."
+                )
         room.members.add(request.user)
         return Response(
             {

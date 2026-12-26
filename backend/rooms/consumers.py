@@ -3,6 +3,8 @@ import time
 from datetime import timedelta
 from asgiref.sync import async_to_sync
 from channels.generic.websocket import WebsocketConsumer
+from django.contrib.auth import get_user
+from django.http import HttpRequest
 from django.contrib.sessions.backends.db import SessionStore
 from django.core.cache import cache
 from django.db import transaction
@@ -60,23 +62,28 @@ class RoomConsumer(WebsocketConsumer):
         self.presence()
 
     def authorized(self):
-        session = SessionStore(session_key=self.scope["session"].session_key)
+        request = HttpRequest()
+        request.session = SessionStore(session_key=self.scope["session"].session_key)
         return (
-            session.get("_auth_user_id") == str(self.user.pk)
+            get_user(request).pk == self.user.pk
             and Room.objects.filter(pk=self.pk, members=self.user).exists()
         )
 
     def touch(self):
-        Presence.objects.update_or_create(
-            channel=self.channel_name, defaults=dict(room_id=self.pk, user=self.user)
-        )
-        Presence.objects.filter(
-            seen__lt=timezone.now() - timedelta(seconds=65)
-        ).delete()
+        now = timezone.now()
+        if not Presence.objects.filter(channel=self.channel_name).update(seen=now):
+            Presence.objects.create(
+                channel=self.channel_name, room_id=self.pk, user=self.user
+            )
+        # One sweep per minute across workers, even with many active rooms.
+        if cache.add("presence:sweep", 1, timeout=60):
+            Presence.objects.filter(seen__lt=now - timedelta(seconds=65)).delete()
 
     def presence(self, local=False):
         users = (
-            Presence.objects.filter(room_id=self.pk)
+            Presence.objects.filter(
+                room_id=self.pk, seen__gte=timezone.now() - timedelta(seconds=65)
+            )
             .values("user_id", "user__username")
             .distinct()
         )

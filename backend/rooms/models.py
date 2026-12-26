@@ -57,9 +57,12 @@ class Message(models.Model):
     body = models.CharField(max_length=500)
     sent = models.DateTimeField(auto_now_add=True)
 
+    class Meta:
+        indexes = [models.Index(fields=["room", "-id"], name="chat_room_recent")]
+
 
 class Presence(models.Model):
     channel = models.CharField(max_length=255, primary_key=True)
     room = models.ForeignKey(Room, on_delete=models.CASCADE)
     user = models.ForeignKey(User, on_delete=models.CASCADE)
-    seen = models.DateTimeField(auto_now=True)
+    seen = models.DateTimeField(auto_now=True, db_index=True)

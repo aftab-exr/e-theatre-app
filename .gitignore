@@ -19,3 +19,33 @@ db.sqlite3
 staticfiles/
 test-results/
 playwright-report/
+
+# Local credentials and environment exports
+.envrc
+*.pem
+*.key
+*.p12
+*.pfx
+/.aws/
+.secrets/
+
+# Local databases, backup exports and caches
+*.sqlite3
+*.sqlite3-*
+*.dump
+*.sql.gz
+/backups/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage/
+*.py[cod]
+*.egg-info/
+node_modules/
+frontend/dist/
+frontend/.vite/
+blob-report/
+*.har
