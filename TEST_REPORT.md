@@ -1,0 +1,54 @@
+# E-Theatre QA · 26 December 2026
+
+Started from GitHub main at `21ac44c`, including Render hostname change `c3b1bf7`. Tested implementation `2216ccb9d6563edd71cdc58e2d9fc1f5969fc487`. The production run used the already deployed site at https://e-theatre-app.onrender.com/ with frontend asset `index-D9CEccuX.js`. The site exposes no verified backend SHA.
+
+Fedora 45 KDE, Python 3.13.18 virtual environment, Node 22.23.4, npm 10.9.9, FFmpeg 9.0.3, Playwright 1.66.1 and headless Chromium 161. One worker ran independent desktop host and mobile guest sessions. Media was a generated WebM served by browser request interception. Authentication, Django, WebSockets and persistence used the target servers. Tests exercised forced autoplay rejection, local volume, fullscreen and playback drift. External media hosting, physical mobile devices, LiveKit and load testing were outside this run.
+
+## Results
+
+| Suite | Total | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: | ---: |
+| Node unit cases | 5 | 5 | 0 | 0 |
+| Django with SQLite | 8 | 8 | 0 | 0 |
+| Django with PostgreSQL and Valkey | 8 | 8 | 0 | 0 |
+| Chromium with SQLite | 5 | 5 | 0 | 0 |
+| Chromium with PostgreSQL and Valkey | 5 | 5 | 0 | 0 |
+| Render before release | 3 | 2 | 1 | 0 |
+| Total | 34 | 33 | 1 | 0 |
+
+Counts include each local database configuration once and the last production attempt per scenario. The 31 local passes represent 18 distinct cases. Earlier harness runs are excluded. Two injected session and discovery fault scenarios run locally only. The live private failure stopped later assertions in that case. Post-release testing is pending.
+
+ESLint, npm test, direct Node case execution, Vite production build, migrations, migration drift checks and Django deployment checks passed. The Render simulation passed with RENDER=true and RENDER_EXTERNAL_HOSTNAME. Omitting the Render flag and explicit hosts correctly failed closed. Rootless Podman built the Dockerfile and passed an isolated image deployment check. Docker Engine itself was not tested. Vite warned about the existing optional LiveKit chunk size.
+
+## Findings
+
+- Render passed registration, session persistence, login rejection and recovery, logout, anonymous route protection, private invitation access, two-way chat, sender and time, lost acknowledgement recovery, host permissions, Settings restoration, late join, playback controls and metadata updates before the private scenario timed out waiting for a removal notification. The production host count and both removed tabs were not verified at that point. Separate public discovery, leave, rejoin, end, socket closure and stale URL checks passed. Dedicated test accounts were retained for reuse. Cleanup is restricted to rooms this run created.
+- Removal relied on a WebSocket close code. The client now also handles a targeted removal frame before closure. The new test checks the HTTP result, host count, both tabs, socket closure, notification, blocked invitation and invalidation after ending. The precise production failure remains unconfirmed pending redeployment.
+- Joining a private theatre lacked a lobby update. A first successful join now schedules an update after commit. Existing members reconnect without causing repeated broadcasts. A second dashboard tab verifies discovery.
+- Local logs showed a discovery 403 after logout. A stale request could reload a new route. Discovery now cancels in-flight requests on unmount or query change. The initial live navigation check had reached anonymous landing and a separate protected navigation reached login. The harness now isolates those assertions and checks logout after reload. A second harness issue involved a preserved profile redirect and an obsolete chat username pattern. The sender assertion now matches the actual generated identity.
+- Malformed successful session responses could leave the loading screen indefinitely. They now offer Retry. Search now respects the API limit of 80 characters.
+- The first PostgreSQL Django run failed in test_sync when a Redis channel lock crossed test event loops. Socket tests now recreate the same configured layer for each loop.
+
+## Running the checks
+
+From frontend with the project virtual environment available, run the following commands.
+
+```sh
+npm ci  # only for a clean install
+npx playwright install --only-shell chromium
+npm run lint
+npm test
+npm run e2e
+npm run test:report
+```
+
+Default browser tests start temporary SQLite and Daphne. Set BASE_URL to an existing loopback server to skip startup. For PostgreSQL and Redis, leave BASE_URL unset and supply QA_DATABASE_URL and QA_REDIS_URL pointing to disposable local services. This mode runs migrations and creates test accounts. Never supply production databases. CHROME_BIN optionally selects an installed compatible browser.
+
+Run `QA_REPORT=playwright-report-live npm run e2e:live` after Render reports the verified release live. Only the approved Render origin is accepted. Local live runs reuse accounts under ignored .secrets with restricted file permissions. Do not share this directory. Manual GitHub Actions runs require a random QA_SEED repository secret of at least 32 characters. Select E-Theatre checks on main and enable live after deployment. Automatic pushes and pull requests use local services only.
+
+## Evidence and release
+
+- Run `npm run test:report` in frontend for the latest default HTML report. This run's other reports are in `frontend/playwright-report-pg/`, `frontend/playwright-report-live/` and `frontend/playwright-report-live-public/`. Pass a directory after `npm run test:report --` to view it. Landing screenshots are attached in the HTML and under the corresponding `data/*.png`.
+- Failed local tests retain screenshots and video under `frontend/test-results/<case>/`. Anonymous local UI failures also retain `trace.zip` there. Successful runs replace previous raw output. No final local failure traces are expected. Authenticated traces are disabled to keep cookies, invite links and request bodies out of archives. Production recordings are disabled. The public landing screenshot and local HTML results are available. Live CI uploads only a sanitized JSON summary.
+- The Actions workflow parses locally. The hosted runner and deployment gate still need verification on GitHub. Set Render auto-deploy to wait for checks or use manual deployment. Publish the QA branch, review the pull request, then merge after the checks pass. Select the merged main commit for Render deployment. The Docker startup command applies migrations before Daphne. Verify /health/ and run the manual live workflow once. Avoid simultaneous runs with the same QA accounts.
+- Review the private removal result before marking the incident resolved. No production database, Redis console or Render service logs were accessed. The deployment was tested through the browser.
