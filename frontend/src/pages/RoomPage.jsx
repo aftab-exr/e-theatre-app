@@ -148,6 +148,9 @@ export default function RoomPage() {
                 .slice(-100);
             setMessages((rows) => mergeChat(rows, d));
             break;
+          case "removed":
+            finish(false);
+            break;
           case "closed":
             finish(true);
             break;

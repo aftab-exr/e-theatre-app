@@ -3,6 +3,7 @@ from unittest.mock import patch
 import time
 import jwt
 from django.contrib.sessions.models import Session
+from django.conf import settings
 from channels.testing import WebsocketCommunicator
 from django.test import TransactionTestCase
 from e_theatre_project.asgi import application
@@ -64,9 +65,14 @@ class Access(TestCase):
             guest.post(path + "join/", {"invite": expired}).status_code, 403
         )
         token = host.post(path + "join/").json()["invite"]
-        self.assertEqual(
-            guest.post(path + "join/", dict(invite=token)).status_code, 200
-        )
+        with self.captureOnCommitCallbacks() as callbacks:
+            self.assertEqual(
+                guest.post(path + "join/", dict(invite=token)).status_code, 200
+            )
+        self.assertEqual(len(callbacks), 1)
+        with self.captureOnCommitCallbacks() as callbacks:
+            self.assertEqual(guest.post(path + "join/").status_code, 200)
+        self.assertEqual(callbacks, [])
         self.assertEqual(guest.post(path + "media/").status_code, 503)
 
         key = "test-only-" * 6
@@ -83,6 +89,9 @@ class Access(TestCase):
 
 class Sockets(TransactionTestCase):
     def setUp(self):
+        # Each async test runs on a new loop. Recreate the configured layer so
+        # channels_redis cannot reuse asyncio locks from a closed test loop.
+        self.enterContext(self.settings(CHANNEL_LAYERS=settings.CHANNEL_LAYERS))
         host, guest = (
             User.objects.create_user("host"),
             User.objects.create_user("guest"),
@@ -269,5 +278,6 @@ class Sockets(TransactionTestCase):
 
         self.assertEqual(await remove(), 204)
         self.assertFalse(await Presence.objects.aexists())
+        self.assertEqual(await guest.receive_json_from(), {"type": "removed"})
         self.assertEqual((await guest.receive_output(timeout=5))["code"], 4403)
         await guest.disconnect()

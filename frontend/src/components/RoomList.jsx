@@ -43,16 +43,21 @@ export default function RoomList() {
     };
   }, []);
   useEffect(() => {
-    let alive = true;
+    const controller = new AbortController();
     const timer = setTimeout(
       () =>
-        api("/api/rooms/?q=" + encodeURIComponent(q))
-          .then((list) => alive && setRooms(list))
-          .catch(() => alive && setRooms(null)),
+        api(
+          "/api/rooms/?q=" + encodeURIComponent(q),
+          undefined,
+          "GET",
+          controller.signal,
+        )
+          .then((list) => !controller.signal.aborted && setRooms(list))
+          .catch(() => !controller.signal.aborted && setRooms(null)),
       200,
     );
     return () => {
-      alive = false;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [q, revision]);
@@ -60,6 +65,7 @@ export default function RoomList() {
     <>
       <input
         type="search"
+        maxLength={80}
         aria-label="Search theatres"
         placeholder="Search theatres…"
         value={q}

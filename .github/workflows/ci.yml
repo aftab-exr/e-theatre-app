@@ -1,5 +1,13 @@
 name: E-Theatre checks
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      live:
+        description: Run dedicated account checks against Render
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -45,10 +53,52 @@ jobs:
           python manage.py migrate --noinput
           python manage.py test
           PRODUCTION=1 ALLOWED_HOSTS=example.org SECRET_KEY=$(openssl rand -hex 48) python manage.py check --deploy --fail-level WARNING
+          PRODUCTION=1 RENDER=true RENDER_EXTERNAL_HOSTNAME=e-theatre-app.onrender.com SECRET_KEY=$(openssl rand -hex 48) python manage.py check --deploy --fail-level WARNING
       - run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
           cd frontend
-          npx playwright install --with-deps chromium
-          sh tests/run.sh
+          npx playwright install --with-deps --only-shell chromium
+          QA_BUILT=1 QA_REPORT=playwright-report-local npm run e2e
+          QA_BUILT=1 QA_DATABASE_URL="$DATABASE_URL" QA_REDIS_URL="$REDIS_URL" npm run e2e
       - run: docker build -t theatre-ci .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-playwright
+          path: |
+            frontend/playwright-report*/
+            frontend/test-results/**/*.png
+            frontend/test-results/**/*.webm
+            frontend/test-results/**/trace.zip
+          retention-days: 5
+  render:
+    needs: checks
+    if: github.event_name == 'workflow_dispatch' && inputs.live && github.ref == 'refs/heads/main'
+    concurrency: render-qa
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: |
+          npm ci
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          npx playwright install --with-deps --only-shell chromium
+      - run: |
+          test "${#QA_SEED}" -ge 32 || { echo 'Configure the QA_SEED repository secret first'; exit 1; }
+          npm run e2e:live
+        env:
+          QA_SEED: ${{ secrets.QA_SEED }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: render-qa
+          path: frontend/render-summary.json
+          retention-days: 5

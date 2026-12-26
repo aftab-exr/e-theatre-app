@@ -1,15 +1,19 @@
-export async function api(path, data, method = data ? "POST" : "GET") {
+export async function api(path, data, method = data ? "POST" : "GET", signal) {
   const csrf = document.cookie.match(/(?:^|; )csrftoken=([^;]+)/)?.[1];
   const res = await fetch(path, {
     method,
+    signal,
     headers: { "Content-Type": "application/json", "X-CSRFToken": csrf || "" },
     body: data ? JSON.stringify(data) : undefined,
     cache: "no-store",
   });
   if (res.status === 204) return;
-  const body = await res
-    .json()
-    .catch(() => ({ detail: "Server unavailable. Please retry." }));
+  const body = await res.json().catch(() => {
+    throw Object.assign(new Error("Server unavailable. Please retry."), {
+      status: res.status,
+    });
+  });
+  signal?.throwIfAborted();
   if (!res.ok) {
     if (
       res.status === 403 &&

@@ -15,7 +15,10 @@ export function AuthProvider({ children }) {
     localStorage.removeItem("accessToken");
     localStorage.removeItem("refreshToken");
     api("/auth/me/")
-      .then((r) => setUser(r.user))
+      .then((r) => {
+        if (r?.user === undefined) throw new Error("Invalid session response");
+        setUser(r.user);
+      })
       .catch(() => setFailed(true));
   }, []);
   if (failed)

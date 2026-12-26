@@ -118,7 +118,10 @@ class RoomViewSet(viewsets.ModelViewSet):
         room = get_object_or_404(Room.objects.select_for_update(), pk=pk)
         if room.blocked.filter(pk=request.user.pk).exists():
             raise PermissionDenied("You were removed from this theatre.")
-        if room.private and not room.members.filter(pk=request.user.pk).exists():
+        joining_private = (
+            room.private and not room.members.filter(pk=request.user.pk).exists()
+        )
+        if joining_private:
             token = (
                 request.data.get("invite") if isinstance(request.data, dict) else None
             )
@@ -139,6 +142,8 @@ class RoomViewSet(viewsets.ModelViewSet):
                     "Request a fresh private invitation from the host."
                 )
         room.members.add(request.user)
+        if joining_private:
+            lobby_changed()
         return Response(
             {
                 **self.get_serializer(room).data,

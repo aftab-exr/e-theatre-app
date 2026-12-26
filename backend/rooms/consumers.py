@@ -174,6 +174,7 @@ class RoomConsumer(WebsocketConsumer):
         if kind == "closed":
             return self.ended()
         if kind == "removed" and payload["user"] == self.user.pk:
+            self.emit({"type": "removed"})
             return self.close(4403)
         if not self.authorized():
             return self.deny()

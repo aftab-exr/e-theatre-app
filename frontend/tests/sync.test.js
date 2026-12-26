@@ -30,3 +30,8 @@ test("history and duplicate or reordered socket events converge by saved ID", ()
     1,
   );
 });
+
+test("a delayed message older than retained history cannot displace newer chat", () => {
+  const rows = Array.from({ length: 100 }, (_, i) => ({ id: i + 10 }));
+  assert.deepEqual(mergeChat(rows, { id: 1 }), rows);
+});
