@@ -5,4 +5,4 @@ channels-redis>=4.3,<5
 dj-database-url>=3,<4
 psycopg[binary]>=3.2,<4
 whitenoise>=6.9,<7
-livekit-api>=1,<2
+livekit-api>=1.2.3,<2

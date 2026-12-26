@@ -52,7 +52,7 @@ def invite(room):
 class RoomViewSet(viewsets.ModelViewSet):
     serializer_class = RoomSerializer
     lookup_value_converter = "uuid"
-    http_method_names = ["get", "post", "patch", "delete", "head", "options"]
+    http_method_names = ("get", "post", "patch", "delete", "head", "options")
 
     def get_throttles(self):
         self.throttle_scope = {
@@ -64,7 +64,7 @@ class RoomViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         rooms = Room.objects.filter(members=self.request.user)
-        if self.action in ("partial_update", "remove", "leave", "destroy"):
+        if self.action in ("partial_update", "remove", "leave", "destroy", "media"):
             return rooms.select_for_update()
         return rooms.select_related("host")
 
@@ -191,19 +191,42 @@ class RoomViewSet(viewsets.ModelViewSet):
         user = get_object_or_404(room.members.exclude(pk=room.host_id), pk=target)
         room.blocked.add(user)
         room.members.remove(user)
-        Presence.objects.filter(room=room, user=user).delete()
+        sessions = Presence.objects.filter(room=room, user=user)
+        channels = list(sessions.values_list("channel", flat=True))
+        sessions.delete()
+        # Also reach tabs whose Redis group subscription expired. The consumer
+        # accepts duplicate revocations safely. Never send before commit.
+        for channel in channels:
+            transaction.on_commit(
+                lambda name=channel: async_to_sync(get_channel_layer().send)(
+                    name,
+                    {"type": "deliver", "payload": {"type": "removed", "user": target}},
+                ),
+                robust=True,
+            )
         notify(room, "removed", user=target)
         lobby_changed()
-        transaction.on_commit(lambda: disconnect(room.pk, target))
-        return Response(status=204)
+        response = Response(status=204)
+
+        def revoke_media():
+            if not disconnect(room.pk, target, blocked=True):
+                response["X-Media-Cleanup"] = "unconfirmed"
+
+        transaction.on_commit(revoke_media)
+        return response
 
     @action(detail=True, methods=["post"])
+    @transaction.atomic
     def media(self, request, pk=None):
         from datetime import timedelta
 
         from livekit import api
 
         room = self.get_object()
+        # Recheck after acquiring the same room lock used for removal. A
+        # concurrent membership deletion may have committed while we waited.
+        if not room.members.filter(pk=request.user.pk).exists():
+            raise PermissionDenied("Membership ended.")
         if not settings.LIVE:
             return Response({"detail": "Screen sharing is disabled."}, status=503)
         host = room.host_id == request.user.pk

@@ -138,6 +138,31 @@ for (const isPrivate of [true, false]) {
         const playing = (p) => p.locator("video").evaluate((v) => !v.paused);
         host.on("dialog", (d) => d.accept());
         if (isPrivate) {
+          let stalePresence,
+            roomSocket,
+            removing = false,
+            suppressed = false,
+            recovery;
+          if (!live) {
+            // Drop the first post-removal snapshot, retaining a real older frame.
+            await host.routeWebSocket("**/ws/rooms/**", (client) => {
+              roomSocket = client;
+              const server = client.connectToServer();
+              server.onMessage((data) => {
+                const frame = JSON.parse(String(data));
+                if (frame.type === "presence") {
+                  if (frame.users.length === 2) stalePresence = data;
+                  if (removing && frame.users.length === 1) {
+                    // Keep the follow-up reply in flight while verifying the HTTP path.
+                    if (suppressed) recovery = data;
+                    suppressed = true;
+                    return;
+                  }
+                }
+                client.send(data);
+              });
+            });
+          }
           await host.goto(origin + "/settings");
           await btn(host, "← Back").click();
           await expect(host).toHaveURL(origin + "/");
@@ -412,8 +437,10 @@ for (const isPrivate of [true, false]) {
             (r) =>
               r.url().endsWith("/remove/") && r.request().method() === "POST",
           );
+          removing = true;
           await btn(host, "Remove").click();
-          expect((await removal).status()).toBe(204);
+          const removed = await removal;
+          expect(removed.status()).toBe(204);
           await expect(btn(host, "People (1)")).toBeVisible();
           await expect(btn(host, "Remove")).toHaveCount(0);
           await expect(duplicate).toHaveURL(origin + "/");
@@ -424,6 +451,38 @@ for (const isPrivate of [true, false]) {
           await expect(
             guest.getByText("The theatre closed or access ended."),
           ).toBeVisible();
+          if (process.env.LIVE_TEST === "1") {
+            expect(await removed.headerValue("x-media-cleanup")).toBeNull();
+            const mediaStatus = await guest.evaluate(async (roomPath) => {
+              const csrf = document.cookie.match(/csrftoken=([^;]+)/)[1];
+              const response = await fetch("/api" + roomPath + "/media/", {
+                method: "POST",
+                headers: { "X-CSRFToken": csrf },
+              });
+              return response.status;
+            }, new URL(link).pathname);
+            expect(mediaStatus).toBe(404);
+          }
+          if (!live) {
+            await expect.poll(() => suppressed).toBe(true);
+            expect(stalePresence).toBeTruthy();
+            // The stale frame can arrive before the recovery snapshot.
+            roomSocket.send(stalePresence);
+            // Wait for a subsequent socket event before checking for resurrection.
+            await btn(host, "Chat").click();
+            await host.getByLabel("Message").fill("after moderation");
+            await btn(host, "Send").click();
+            await expect(host.getByRole("log")).toContainText(
+              "after moderation",
+            );
+            await expect(btn(host, "People (1)")).toBeVisible();
+            await expect.poll(() => Boolean(recovery)).toBe(true);
+            removing = false;
+            roomSocket.send(recovery);
+            roomSocket.send(stalePresence);
+            await btn(host, "People (1)").click();
+            await expect(btn(host, "Remove")).toHaveCount(0);
+          }
           await visitInvite(guest, link);
           await expect(
             guest.getByText("You were removed from this theatre."),

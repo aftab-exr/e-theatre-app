@@ -1,19 +1,18 @@
 import asyncio
-from unittest.mock import patch
 import time
+from unittest.mock import patch
+
 import jwt
-from django.contrib.sessions.models import Session
-from django.conf import settings
-from django.core.cache import cache
 from channels.testing import WebsocketCommunicator
-from django.test import TransactionTestCase
-from e_theatre_project.asgi import application
-from .models import Room
-
-
+from django.conf import settings
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.contrib.sessions.models import Session
+from django.core.cache import cache
+from django.test import TestCase, TransactionTestCase
+from e_theatre_project.asgi import application
 from rest_framework.test import APIClient
+
+from .models import Room
 
 
 class Access(TestCase):
@@ -41,9 +40,9 @@ class Access(TestCase):
         client.force_login(User.objects.create_user("limited", pk=9987))
         for _ in range(10):
             self.assertEqual(
-                client.post("/api/rooms/", dict(name="Test")).status_code, 201
+                client.post("/api/rooms/", {"name": "Test"}).status_code, 201
             )
-        self.assertEqual(client.post("/api/rooms/", dict(name="Test")).status_code, 429)
+        self.assertEqual(client.post("/api/rooms/", {"name": "Test"}).status_code, 429)
 
     def test_private(self):
         host, guest = APIClient(), APIClient()
@@ -52,11 +51,11 @@ class Access(TestCase):
         base = "/api/rooms/"
         self.assertEqual(
             host.post(
-                base, dict(name="x", current_video_url="http://bad.org/x.mp4")
+                base, {"name": "x", "current_video_url": "http://bad.org/x.mp4"}
             ).status_code,
             400,
         )
-        room = host.post(base, dict(name="Test", private=True)).json()
+        room = host.post(base, {"name": "Test", "private": True}).json()
         path = base + room["id"] + "/"
         self.assertEqual(guest.get(base).json(), [])
         self.assertEqual(guest.post(path + "join/").status_code, 403)
@@ -69,7 +68,7 @@ class Access(TestCase):
         before = cache.get("lobby:version")
         with self.captureOnCommitCallbacks(execute=True):
             self.assertEqual(
-                guest.post(path + "join/", dict(invite=token)).status_code, 200
+                guest.post(path + "join/", {"invite": token}).status_code, 200
             )
         self.assertNotEqual(cache.get("lobby:version"), before)
         with self.captureOnCommitCallbacks() as callbacks:
@@ -84,7 +83,7 @@ class Access(TestCase):
                 decoded = jwt.decode(token, key, algorithms=["HS256"])
                 self.assertEqual(decoded["video"]["room"], room["id"])
                 self.assertEqual(decoded["video"]["canPublish"], client is host)
-        self.assertEqual(guest.patch(path, dict(name="bad")).status_code, 403)
+        self.assertEqual(guest.patch(path, {"name": "bad"}).status_code, 403)
         self.assertEqual(guest.delete(path).status_code, 403)
         self.assertEqual(host.delete(path).status_code, 204)
 
@@ -180,15 +179,15 @@ class Sockets(TransactionTestCase):
         self.assertEqual(
             (await read(host, "error"))["message"], "Invalid room command."
         )
-        await host.send_json_to(dict(type="seek", position=-1))
+        await host.send_json_to({"type": "seek", "position": -1})
         await read(host, "error")
-        await host.send_json_to(dict(type="play", position=23))
+        await host.send_json_to({"type": "play", "position": 23})
         self.assertTrue((await read(host, "state"))["playing"])
         await guest.connect(timeout=1)
         self.assertEqual((await read(guest, "state"))["position"], 23)
-        await guest.send_json_to(dict(type="pause", position=0))
+        await guest.send_json_to({"type": "pause", "position": 0})
         self.assertEqual((await read(guest, "error"))["message"], "Host only.")
-        await guest.send_json_to(dict(type="chat", text="Hello"))
+        await guest.send_json_to({"type": "chat", "text": "Hello"})
         self.assertEqual((await read(host, "chat"))["username"], "guest")
         await guest.disconnect()
         guest = socket(self.cookies[1])
@@ -196,13 +195,14 @@ class Sockets(TransactionTestCase):
         self.assertEqual((await read(guest, "history"))["items"][0]["text"], "Hello")
         await read(guest, "presence")
         await Session.objects.all().adelete()
-        await guest.send_json_to(dict(type="ping"))
+        await guest.send_json_to({"type": "ping"})
         self.assertEqual((await guest.receive_output(timeout=3))["code"], 4403)
         await guest.disconnect()
         await host.disconnect()
 
     async def test_chat_ack_replay_and_missed_group_delivery(self):
         from channels.layers import get_channel_layer
+
         from .models import Message, Presence
 
         async def open_socket(cookie):
@@ -252,6 +252,7 @@ class Sockets(TransactionTestCase):
 
     async def test_guest_controls_and_removed_membership(self):
         from channels.db import database_sync_to_async
+
         from .models import Presence
 
         guest = WebsocketCommunicator(
@@ -328,3 +329,115 @@ class Sockets(TransactionTestCase):
             self.assertEqual(await lobby.receive_from(), "pong")
         finally:
             await lobby.disconnect()
+
+    async def test_removal_reaches_tabs_without_group_and_recovers_host_presence(self):
+        from channels.db import database_sync_to_async
+        from channels.layers import get_channel_layer
+
+        from .models import Presence
+
+        room = await Room.objects.aget()
+        guest = await User.objects.aget(username="guest")
+        connections = []
+
+        async def read_presence(client):
+            while True:
+                event = await client.receive_json_from(timeout=3)
+                if event["type"] == "presence":
+                    return event
+
+        @database_sync_to_async
+        def remove():
+            client = APIClient()
+            client.cookies["sessionid"] = self.cookies[0].decode().split("=")[1]
+            return client.post(
+                f"/api/rooms/{room.pk}/remove/", {"user": guest.pk}
+            ).status_code
+
+        try:
+            for index in (1, 1, 0):
+                client = WebsocketCommunicator(
+                    application,
+                    self.path,
+                    headers=[
+                        (b"origin", b"http://localhost"),
+                        (b"cookie", self.cookies[index]),
+                    ],
+                )
+                self.assertTrue((await client.connect(timeout=5))[0])
+                connections.append(client)
+                before = await read_presence(client)
+            self.assertEqual(len(before["users"]), 2)
+            layer = get_channel_layer()
+            async for row in Presence.objects.filter(room=room):
+                await layer.group_discard(f"room.{room.pk}", row.channel)
+            self.assertEqual(await remove(), 204)
+            for tab in connections[:2]:
+                while True:
+                    event = await tab.receive_json_from(timeout=3)
+                    if event["type"] == "removed":
+                        break
+                self.assertEqual((await tab.receive_output(timeout=3))["code"], 4403)
+            host = connections[-1]
+            await host.send_json_to({"type": "presence"})
+            after = await read_presence(host)
+            self.assertGreater(after["sequence"], before["sequence"])
+            self.assertEqual([u["user_id"] for u in after["users"]], [room.host_id])
+        finally:
+            for client in connections:
+                await client.disconnect()
+
+    def test_revocation_uses_guest_identity_and_denies_new_media(self):
+        from unittest.mock import AsyncMock
+
+        room = Room.objects.get()
+        guest = User.objects.get(username="guest")
+        client = APIClient()
+        client.force_login(room.host)
+        path = f"/api/rooms/{room.pk}/"
+        with self.settings(LIVE=True), patch("livekit.api.LiveKitAPI") as sdk:
+            revoke = AsyncMock()
+            sdk.return_value.__aenter__.return_value.room.remove_participant = revoke
+            start = int(time.time())
+            response = client.post(path + "remove/", {"user": guest.pk})
+            self.assertEqual(response.status_code, 204)
+            self.assertNotIn("X-Media-Cleanup", response)
+            revoke.assert_awaited_once()
+            identity = revoke.await_args.args[0]
+            self.assertEqual(identity.room, str(room.pk))
+            self.assertEqual(identity.identity, str(guest.pk))
+            self.assertGreater(identity.revoke_token_ts, start)
+            client.force_login(guest)
+            self.assertEqual(client.post(path + "media/").status_code, 404)
+            self.assertEqual(client.post(path + "join/").status_code, 403)
+
+    def test_media_failure_never_rolls_back_removal(self):
+        room = Room.objects.get()
+        guest = User.objects.get(username="guest")
+        client = APIClient()
+        client.force_login(room.host)
+        with (
+            self.settings(LIVE=True),
+            patch("rooms.media.revoke", side_effect=TimeoutError),
+            self.assertLogs("rooms.media", level="WARNING"),
+        ):
+            response = client.post(f"/api/rooms/{room.pk}/remove/", {"user": guest.pk})
+        self.assertEqual(response.status_code, 204)
+        self.assertEqual(response["X-Media-Cleanup"], "unconfirmed")
+        self.assertFalse(room.members.filter(pk=guest.pk).exists())
+        self.assertTrue(room.blocked.filter(pk=guest.pk).exists())
+
+    def test_livekit_already_disconnected_is_idempotent(self):
+        from livekit import api
+
+        from .media import disconnect
+
+        missing = api.ServerError(
+            api.ServerErrorCode.NOT_FOUND, "participant absent", status=404
+        )
+        with (
+            self.settings(LIVE=True),
+            patch("rooms.media.revoke", side_effect=missing) as rpc,
+        ):
+            self.assertTrue(disconnect("test-room", 42, blocked=True))
+            rpc.assert_awaited_once_with("test-room", 42, True)

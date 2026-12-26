@@ -1,5 +1,48 @@
 # E-Theatre QA · 26 December 2026
 
+## Host presence after removal with LiveKit
+
+Baseline `9d6f552` on main. Release branch `fix/removal-presence`. **Production remains unverified.** The supplied Render report in `frontend/playwright-report-livekit/` recorded 2/3 passes. Screen sharing passed before the private test failed on People (1) following a successful 204. Public discovery and the landing scenario passed.
+
+### Failure and correction
+
+The host ignored the successful removal response and waited for a Channels snapshot. Deleting the participant's presence rows also meant their later socket disconnects had no rows left to delete and usually produced no additional presence broadcast. A missed snapshot could therefore leave the count wrong until the 20-second heartbeat. The production trace does not establish exactly where that notification was missed. LiveKit cleanup runs after database commit and can delay HTTP completion.
+
+The local pre-change test withheld the first one-person snapshot and reproduced the unchanged People (1) assertion failure after 204. The corrected test also holds back the recovery snapshot, checks the count and row removal, then replays the older two-person frame before and after recovery. The list now drops only a confirmed block, filters blocked IDs for that room and rejects older sequence numbers on each socket. Counts come from the rendered list. One authorized refresh follows successful moderation. The heartbeat interval is unchanged.
+
+After commit, the server sends directly to every recorded guest channel as well as the room group. Regression tests discard the Redis subscriptions for two guest tabs and the host, check both closes and request fresh host presence. Token issuance takes the room lock and rechecks membership. The browser verifies denial of new media access after removal. A cleanup timeout leaves membership revoked and signals the host tab to disconnect its publisher. The timeout response is unit tested. A real provider outage was not induced.
+
+The backend requests an [explicit LiveKit Cloud revocation cutoff](https://docs.livekit.io/intro/basics/rooms-participants-tracks/participants/#removeparticipant-revoke-token-ts) for permanent blocks. The Python API dependency minimum is now 1.2.3 for the required protocol field. During local testing the guest sometimes disconnected before the service call. A service not-found result is idempotent. [Cloud token revocation differs from self-hosted behavior](https://docs.livekit.io/frontends/reference/tokens-grants/#token-revocation). Local testing covered the outgoing cutoff, actual service calls, browser screen capture using generated tracks and new-token denial. It cannot prove Cloud rejects a previously issued token.
+
+### Local verification
+
+| Suite | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| Node unit cases | 5 | 0 | 0 |
+| Django on SQLite | 13 | 0 | 0 |
+| Django on PostgreSQL with Valkey | 13 | 0 | 0 |
+| Chromium, SQLite without LiveKit | 6 | 0 | 0 |
+| Chromium, SQLite with local LiveKit | 6 | 0 | 0 |
+| Chromium, PostgreSQL and Valkey with local LiveKit | 6 | 0 | 0 |
+| Total | 49 | 0 | 0 |
+
+These 49 final executions cover 24 distinct test cases. Earlier failure reproductions and targeted reruns are excluded. HTML reports are in `frontend/playwright-report/`, `frontend/playwright-report-lk-local/` and `frontend/playwright-report-pg-livekit/` respectively.
+
+One headless Chromium worker ran the browser suites. The production build, ESLint, Ruff on the four edited Python files, migration drift and Django deployment checks passed. Rootless Podman built the Dockerfile and verified the SDK field and deployment checks inside the image. The Vite build retained the optional LiveKit chunk size warning. No migration or environment changes are needed.
+
+The first local media connection needed loopback WebRTC candidates. The disposable Podman server used test-only credentials and loopback networking. No production secrets, service settings or deployment architecture changed. Test reports under `frontend/` include `playwright-report-removal-repro` for the original failure, `playwright-report-removal-target` for the isolated correction and `playwright-report-lk-local` for the local media run. Authenticated network traces remain disabled.
+
+After CI and Render deployment of the verified revision, run the following in frontend. Require all three scenarios to pass before closing the incident.
+
+```sh
+LIVE_TEST=1 QA_REPORT=playwright-report-livekit npm run e2e:live
+npm run test:report -- playwright-report-livekit
+```
+
+---
+
+## Earlier discovery checkpoint
+
 ## Discovery after End Theatre · local release candidate
 
 Baseline `1cbd3ef` on main. Changes are on `fix/discovery-after-end`. **Render verification is pending.** The latest supplied Render HTML report showed 2 of 3 passing. Private screening with removal and landing/navigation passed. Public discovery still showed one ended theatre after 15 seconds. An isolated live rerun passed in 20.7 seconds on unchanged code, consistent with an intermittent failure.

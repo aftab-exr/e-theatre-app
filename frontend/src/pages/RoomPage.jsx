@@ -21,7 +21,11 @@ export default function RoomPage() {
     [sending, setSending] = useState(false),
     [unread, setUnread] = useState(false),
     [live, setLive] = useState(false),
+    [mediaSession, resetMedia] = useState(0),
     [peopleTab, setTab] = useState(false);
+  // A successful host removal permanently blocks this user for this room.
+  // RoomGate remounts the page on a room change.
+  const blocked = useRef(new Set());
   const socket = useRef(),
     log = useRef(),
     pending = useRef(),
@@ -77,7 +81,8 @@ export default function RoomPage() {
           "/",
       );
       socket.current = ws;
-      let last = Date.now();
+      let last = Date.now(),
+        presenceSequence = 0;
       ws.onopen = () => {
         if (disposed) return ws.close();
         setStatus("Synchronizing…");
@@ -118,7 +123,11 @@ export default function RoomPage() {
             break;
           }
           case "presence":
-            setPeople(d.users);
+            if (d.sequence != null) {
+              if (d.sequence <= presenceSequence) break;
+              presenceSequence = d.sequence;
+            }
+            setPeople(d.users.filter((p) => !blocked.current.has(p.user_id)));
             break;
           case "history":
             ids.current = d.items.map((m) => m.id);
@@ -217,6 +226,29 @@ export default function RoomPage() {
       return false;
     }
   }
+  async function removeParticipant(userId) {
+    if (!confirm("Remove and block this participant?")) return;
+    try {
+      const result = await api(path + "remove/", { user: userId });
+      if (result?.mediaCleanupUnconfirmed) {
+        // Unmounting Live disconnects any current publisher, including an
+        // in-progress connection. Keep chat and URL playback available.
+        setLive(false);
+        resetMedia((n) => n + 1);
+        notify(
+          "Participant removed. Live disconnect unconfirmed. Screen sharing closed on this tab.",
+        );
+      }
+      blocked.current.add(userId);
+      setPeople((current) => current.filter((p) => p.user_id !== userId));
+      // Also recover unrelated joins or departures missed during moderation.
+      // A reconnect already gets a full snapshot.
+      if (socket.current?.readyState === WebSocket.OPEN)
+        send({ type: "presence" });
+    } catch (e) {
+      notify(e.message);
+    }
+  }
   if (!room)
     return (
       <section className="panel">
@@ -312,6 +344,7 @@ export default function RoomPage() {
             </details>
           )}
           <Live
+            key={mediaSession}
             path={path}
             enabled={room.live}
             hostId={room.host}
@@ -370,14 +403,7 @@ export default function RoomPage() {
                   {p.user_id === room.host
                     ? "· Host"
                     : host && (
-                        <button
-                          onClick={() =>
-                            confirm("Remove and block this participant?") &&
-                            api(path + "remove/", { user: p.user_id }).catch(
-                              (e) => notify(e.message),
-                            )
-                          }
-                        >
+                        <button onClick={() => removeParticipant(p.user_id)}>
                           Remove
                         </button>
                       )}

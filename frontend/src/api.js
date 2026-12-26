@@ -7,7 +7,11 @@ export async function api(path, data, method = data ? "POST" : "GET", signal) {
     body: data ? JSON.stringify(data) : undefined,
     cache: "no-store",
   });
-  if (res.status === 204) return;
+  if (res.status === 204) {
+    if (res.headers.get("X-Media-Cleanup") === "unconfirmed")
+      return { mediaCleanupUnconfirmed: true };
+    return;
+  }
   const body = await res.json().catch(() => {
     throw Object.assign(new Error("Server unavailable. Please retry."), {
       status: res.status,

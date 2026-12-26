@@ -1,17 +1,19 @@
 import json
 import time
-from uuid import UUID
 from datetime import timedelta
+from uuid import UUID
+
 from asgiref.sync import async_to_sync
 from channels.generic.websocket import WebsocketConsumer
 from django.contrib.auth import get_user
-from django.http import HttpRequest
 from django.contrib.sessions.backends.db import SessionStore
 from django.core.cache import cache
 from django.db import transaction
+from django.http import HttpRequest
 from django.utils import timezone
 from redis.exceptions import RedisError
-from .models import Room, Message, Presence
+
+from .models import Message, Presence, Room
 
 
 def limited(key, count, seconds):
@@ -21,27 +23,27 @@ def limited(key, count, seconds):
 
 
 def state(room):
-    return dict(
-        type="state",
-        src=room.current_video_url,
-        name=room.name,
-        private=room.private,
-        playing=room.playback_state == "playing",
-        position=room.current_timestamp,
-        updated=room.updated.timestamp(),
-        now=time.time(),
-    )
+    return {
+        "type": "state",
+        "src": room.current_video_url,
+        "name": room.name,
+        "private": room.private,
+        "playing": room.playback_state == "playing",
+        "position": room.current_timestamp,
+        "updated": room.updated.timestamp(),
+        "now": time.time(),
+    }
 
 
 def message(row):
-    return dict(
-        type="chat",
-        id=row.pk,
-        clientId=str(row.client_id) if row.client_id else None,
-        username=row.author.username,
-        text=row.body,
-        sent=row.sent.isoformat(),
-    )
+    return {
+        "type": "chat",
+        "id": row.pk,
+        "clientId": str(row.client_id) if row.client_id else None,
+        "username": row.author.username,
+        "text": row.body,
+        "sent": row.sent.isoformat(),
+    }
 
 
 def session_valid(scope):
@@ -98,7 +100,9 @@ class RoomConsumer(WebsocketConsumer):
         self.accept()
         self.history()
         self.snapshot()
-        self.broadcast(dict(type="presence"))
+        self.presence_sequence = 0
+        self.presence()
+        self.broadcast({"type": "presence"}, skip_sender=True)
 
     def snapshot(self):
         room = Room.objects.filter(pk=self.pk).first()
@@ -113,7 +117,7 @@ class RoomConsumer(WebsocketConsumer):
             .order_by("-id")[:100]
         )
         self.emit(
-            dict(type="history", items=list(reversed([message(row) for row in rows])))
+            {"type": "history", "items": list(reversed([message(row) for row in rows]))}
         )
 
     def authorized(self):
@@ -153,13 +157,20 @@ class RoomConsumer(WebsocketConsumer):
             .values("user_id", "user__username")
             .distinct()
         )
-        self.emit(dict(type="presence", users=list(users)))
+        self.presence_sequence += 1
+        self.emit(
+            {
+                "type": "presence",
+                "sequence": self.presence_sequence,
+                "users": list(users),
+            }
+        )
 
     def disconnect(self, code):
         removed = Presence.objects.filter(channel=self.channel_name).delete()[0]
         async_to_sync(self.channel_layer.group_discard)(self.group, self.channel_name)
         if removed:
-            self.broadcast(dict(type="presence"))
+            self.broadcast({"type": "presence"})
 
     def emit(self, payload):
         self.send(text_data=json.dumps(payload))
@@ -167,21 +178,22 @@ class RoomConsumer(WebsocketConsumer):
     def broadcast(self, payload, skip_sender=False):
         async_to_sync(self.channel_layer.group_send)(
             self.group,
-            dict(
-                type="deliver",
-                payload=payload,
-                skip=self.channel_name if skip_sender else None,
-            ),
+            {
+                "type": "deliver",
+                "payload": payload,
+                "skip": self.channel_name if skip_sender else None,
+            },
         )
 
     def deliver(self, event):
-        if event.get("skip") == self.channel_name:
+        if getattr(self, "revoked", False) or event.get("skip") == self.channel_name:
             return
         payload = event["payload"]
         kind = payload["type"]
         if kind == "closed":
             return self.ended()
         if kind == "removed" and payload["user"] == self.user.pk:
+            self.revoked = True
             self.emit({"type": "removed"})
             return self.close(4403)
         if not self.authorized():
@@ -213,6 +225,12 @@ class RoomConsumer(WebsocketConsumer):
         except (ValueError, RecursionError):
             data = None
         kind = data.get("type") if isinstance(data, dict) else None
+        if kind == "presence":
+            if limited(f"roster:{self.user.pk}", 20, 10):
+                return self.emit(
+                    {"type": "error", "message": "Slow down and try again."}
+                )
+            return self.presence()
         if kind == "ping":
             async_to_sync(self.channel_layer.group_add)(self.group, self.channel_name)
             if not self.touch():
@@ -231,7 +249,7 @@ class RoomConsumer(WebsocketConsumer):
             body = data.get("text")
             if limited(f"chat:{self.user.pk}", 8, 10):
                 return self.emit(
-                    dict(type="error", message="Slow down and try again shortly.")
+                    {"type": "error", "message": "Slow down and try again shortly."}
                 )
             if (
                 isinstance(body, str)
@@ -249,7 +267,7 @@ class RoomConsumer(WebsocketConsumer):
                         client_id = UUID(str(raw_id))
                     except ValueError:
                         return self.emit(
-                            dict(type="error", message="Invalid message ID.")
+                            {"type": "error", "message": "Invalid message ID."}
                         )
                     row, created = Message.objects.get_or_create(
                         room_id=self.pk,
@@ -259,7 +277,7 @@ class RoomConsumer(WebsocketConsumer):
                     )
                     if not created and row.body != body.strip():
                         return self.emit(
-                            dict(type="error", message="Message ID already used.")
+                            {"type": "error", "message": "Message ID already used."}
                         )
                 else:
                     # In-flight clients from before the deploy have no retry key.
@@ -274,10 +292,10 @@ class RoomConsumer(WebsocketConsumer):
                         self.broadcast(saved, skip_sender=True)
                     except (RedisError, OSError):
                         self.emit(
-                            dict(
-                                type="error",
-                                message="Message saved. Live delivery is delayed.",
-                            )
+                            {
+                                "type": "error",
+                                "message": "Message saved. Live delivery is delayed.",
+                            }
                         )
                     old = Message.objects.filter(room_id=self.pk).order_by("-id")
                     old.filter(
@@ -292,7 +310,7 @@ class RoomConsumer(WebsocketConsumer):
                     if not room:
                         return self.ended()
                     if room.host_id != self.user.pk:
-                        return self.emit(dict(type="error", message="Host only."))
+                        return self.emit({"type": "error", "message": "Host only."})
                     if kind != "seek":
                         room.playback_state = "playing" if kind == "play" else "paused"
                     room.current_timestamp = position
@@ -303,4 +321,4 @@ class RoomConsumer(WebsocketConsumer):
                 current = {**state(room), "seek": kind == "seek"}
                 self.emit(current)
                 return self.broadcast(current, skip_sender=True)
-        self.emit(dict(type="error", message="Invalid room command."))
+        self.emit({"type": "error", "message": "Invalid room command."})
