@@ -1,4 +1,5 @@
 import os
+import re
 import secrets
 import dj_database_url
 from pathlib import Path
@@ -11,9 +12,22 @@ SECRET_KEY = (
     if PRODUCTION
     else os.getenv("SECRET_KEY") or secrets.token_urlsafe(64)
 )
-ALLOWED_HOSTS = (
-    os.environ["ALLOWED_HOSTS"] if PRODUCTION else "localhost,127.0.0.1,testserver"
-).split(",")
+# Accept configured hosts and the exact hostname assigned by Render.
+# Never use a wildcard for production host validation.
+ALLOWED_HOSTS = [
+    host.strip()
+    for host in (
+        os.getenv("ALLOWED_HOSTS", "")
+        if PRODUCTION
+        else "localhost,127.0.0.1,testserver"
+    ).split(",")
+    if host.strip()
+]
+if PRODUCTION and os.getenv("RENDER") == "true":
+    render_hostname = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
+    if re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.onrender\.com", render_hostname):
+        if render_hostname not in ALLOWED_HOSTS:
+            ALLOWED_HOSTS.append(render_hostname)
 SESSION_COOKIE_SECURE = CSRF_COOKIE_SECURE = PRODUCTION
 SESSION_COOKIE_AGE = 86400
 SECURE_REFERRER_POLICY = "no-referrer"
@@ -36,6 +50,7 @@ if PRODUCTION and (
     or not REDIS.startswith(("redis://", "rediss://"))
     or DATABASES["default"]["ENGINE"] != "django.db.backends.postgresql"
     or len(SECRET_KEY) < 50
+    or not ALLOWED_HOSTS
     or "*" in ALLOWED_HOSTS
 ):
     raise ValueError(
