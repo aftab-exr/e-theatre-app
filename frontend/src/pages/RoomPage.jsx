@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useContext } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { AuthContext } from "../context/session";
 import { api } from "../api";
+import { notifyDiscovery } from "../discovery";
 import { mergeChat } from "../sync";
 import Player from "../components/Player";
 import Live from "../components/Live";
@@ -152,6 +153,7 @@ export default function RoomPage() {
             finish(false);
             break;
           case "closed":
+            notifyDiscovery();
             finish(true);
             break;
           case "error":
@@ -234,6 +236,7 @@ export default function RoomPage() {
       return;
     try {
       await (host ? api(path, null, "DELETE") : api(path + "leave/", {}));
+      if (host) notifyDiscovery();
       go("/", { replace: true });
     } catch (e) {
       notify(e.message);

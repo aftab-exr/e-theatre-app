@@ -1,16 +1,29 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api";
+import { discoveryChannel } from "../discovery";
 export default function RoomList() {
   const [rooms, setRooms] = useState(),
     [q, setQ] = useState("");
   const [revision, refresh] = useState(0);
+  const searchChanged = useRef(false);
   useEffect(() => {
     let ws,
       closed = false,
       timer,
       pulse,
       failures = 0;
+    const channel = discoveryChannel();
+    function invalidate() {
+      if (closed) return;
+      searchChanged.current = false;
+      refresh((n) => n + 1);
+    }
+    if (channel) channel.onmessage = invalidate;
+    function visible() {
+      if (document.visibilityState === "visible") invalidate();
+    }
+    document.addEventListener("visibilitychange", visible);
     function connect() {
       ws = new WebSocket(
         (location.protocol === "https:" ? "wss://" : "ws://") +
@@ -20,13 +33,17 @@ export default function RoomList() {
       ws.onopen = () => {
         if (closed) return ws.close();
         failures = 0;
-        refresh((n) => n + 1);
+        invalidate();
+        let pending = false;
+        ws.onmessage = (e) => {
+          pending = false;
+          if (e.data === "changed") invalidate();
+        };
         pulse = setInterval(() => {
+          if (pending) return ws.close();
+          pending = true;
           if (ws.readyState === 1) ws.send("ping");
         }, 45000);
-      };
-      ws.onmessage = (e) => {
-        if (e.data === "changed") refresh((n) => n + 1);
       };
       ws.onclose = (e) => {
         clearInterval(pulse);
@@ -37,6 +54,8 @@ export default function RoomList() {
     connect();
     return () => {
       closed = true;
+      channel?.close();
+      document.removeEventListener("visibilitychange", visible);
       clearTimeout(timer);
       clearInterval(pulse);
       ws.close();
@@ -44,18 +63,19 @@ export default function RoomList() {
   }, []);
   useEffect(() => {
     const controller = new AbortController();
-    const timer = setTimeout(
-      () =>
-        api(
-          "/api/rooms/?q=" + encodeURIComponent(q),
-          undefined,
-          "GET",
-          controller.signal,
-        )
-          .then((list) => !controller.signal.aborted && setRooms(list))
-          .catch(() => !controller.signal.aborted && setRooms(null)),
-      200,
-    );
+    const load = () =>
+      api(
+        "/api/rooms/?q=" + encodeURIComponent(q),
+        undefined,
+        "GET",
+        controller.signal,
+      )
+        .then((list) => !controller.signal.aborted && setRooms(list))
+        .catch(() => !controller.signal.aborted && setRooms(null));
+    // Only typing is debounced. Background tabs can heavily throttle timers.
+    let timer;
+    if (searchChanged.current) timer = setTimeout(load, 200);
+    else load();
     return () => {
       controller.abort();
       clearTimeout(timer);
@@ -69,7 +89,10 @@ export default function RoomList() {
         aria-label="Search theatres"
         placeholder="Search theatres…"
         value={q}
-        onChange={(e) => setQ(e.target.value)}
+        onChange={(e) => {
+          searchChanged.current = true;
+          setQ(e.target.value);
+        }}
       />
       <section className="grid">
         {rooms === undefined ? (

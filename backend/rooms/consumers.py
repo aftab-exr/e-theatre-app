@@ -56,6 +56,7 @@ class LobbyConsumer(WebsocketConsumer):
     def connect(self):
         if not self.scope["user"].is_authenticated:
             return self.close()
+        self.version = cache.get("lobby:version")
         async_to_sync(self.channel_layer.group_add)("lobby", self.channel_name)
         self.accept()
 
@@ -68,11 +69,18 @@ class LobbyConsumer(WebsocketConsumer):
         if not session_valid(self.scope):
             return self.close(4403)
         async_to_sync(self.channel_layer.group_add)("lobby", self.channel_name)
+        # A lost group membership can leave a healthy socket with stale data.
+        # Repair it on the existing heartbeat without polling the rooms table.
+        version = cache.get("lobby:version")
+        if self.version != version:
+            self.version = version
+            self.send(text_data="changed")
         self.send(text_data="pong")
 
     def changed(self, event):
         if not session_valid(self.scope):
             return self.close(4403)
+        self.version = event.get("version")
         self.send(text_data="changed")
 
 

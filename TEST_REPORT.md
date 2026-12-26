@@ -1,5 +1,33 @@
 # E-Theatre QA · 26 December 2026
 
+## Discovery after End Theatre · local release candidate
+
+Baseline `1cbd3ef` on main. Changes are on `fix/discovery-after-end`. **Render verification is pending.** The latest supplied Render HTML report showed 2 of 3 passing. Private screening with removal and landing/navigation passed. Public discovery still showed one ended theatre after 15 seconds. An isolated live rerun passed in 20.7 seconds on unchanged code, consistent with an intermittent failure.
+
+### Diagnosis and regression
+
+The host endpoint deletes the row in a transaction and publishes room closure and lobby invalidation after commit. Discovery uses a fresh permission-filtered query. Previously a dashboard missing one update could retain the old list indefinitely, even on a healthy connection. Its heartbeat renewed group membership without reconciling dropped changes. All refreshes also depended on a search debounce timer.
+
+The local reproduction suppressed exactly one lobby change on one tab. The original zero-count assertion failed with one ticket visible. The API had already returned 204 for deletion and an empty search result. A second dashboard received the change. This demonstrates a missed-event failure mode. No network trace from the original Render failure was available to establish the exact production trigger.
+
+The fix signals same-origin tabs on confirmed room closure. Every tab obtains results from its own authenticated API. No invitation, room data or credentials are broadcast. The lobby now checks an opaque change marker on its existing 45-second heartbeat. A missing group event triggers a refresh on that heartbeat. No periodic room-list HTTP polling was added. Dashboard events bypass the typing delay, and reconnecting or returning to a visible dashboard revalidates discovery. The API prohibits shared caching. Superseded requests are aborted and late responses ignored.
+
+The unchanged zero-count assertion passed with the dropped notification. A second tab with BroadcastChannel disabled checked independent WebSocket delivery. The backend regression verifies row deletion, denied rejoin, empty discovery and a single recovery notification after a deliberately lost group event. A browser regression delivers an obsolete result after a newer empty list and checks recovery after a socket restart.
+
+### Final local results
+
+All 35 executions passed with zero failures or skips. The 20 distinct tests comprise 5 frontend unit cases plus 9 Django and 6 Playwright cases each run on SQLite and on PostgreSQL 18 with Valkey 9. ESLint, the production build and migration drift check passed. These totals exclude the pre-change reproduction and isolated reruns.
+
+### Evidence
+
+Local Playwright HTML directories under `frontend/` include `playwright-report-isolated` for the pre-change live rerun, `playwright-report-repro` for the controlled failure and screenshots, `playwright-report-target` for the corrected isolated test, `playwright-report` for SQLite and `playwright-report-pg` for PostgreSQL. Run `npm run test:report` from frontend. No authenticated traces were recorded.
+
+After deployment, run `QA_REPORT=playwright-report-deployed npm run e2e:live` from frontend and confirm all three production scenarios. The earlier report below is historical.
+
+---
+
+## Previous QA checkpoint
+
 Started from GitHub main at `21ac44c`, including Render hostname change `c3b1bf7`. Tested implementation `2216ccb9d6563edd71cdc58e2d9fc1f5969fc487`. The production run used the already deployed site at https://e-theatre-app.onrender.com/ with frontend asset `index-D9CEccuX.js`. The site exposes no verified backend SHA.
 
 Fedora 45 KDE, Python 3.13.18 virtual environment, Node 22.23.4, npm 10.9.9, FFmpeg 9.0.3, Playwright 1.66.1 and headless Chromium 161. One worker ran independent desktop host and mobile guest sessions. Media was a generated WebM served by browser request interception. Authentication, Django, WebSockets and persistence used the target servers. Tests exercised forced autoplay rejection, local volume, fullscreen and playback drift. External media hosting, physical mobile devices, LiveKit and load testing were outside this run.

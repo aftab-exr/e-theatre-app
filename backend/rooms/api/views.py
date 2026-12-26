@@ -1,17 +1,22 @@
-from rooms.media import disconnect
+from uuid import uuid4
+
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from django.conf import settings
 from django.core import signing
+from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from rest_framework import viewsets, serializers
+from rest_framework import serializers, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
-from rooms.models import Room, Presence
+
+from rooms.media import disconnect
+from rooms.models import Presence, Room
+
 from .serializers import RoomSerializer
 
 
@@ -26,9 +31,15 @@ def notify(room, kind, **data):
 
 
 def lobby_changed():
+    # One opaque marker per committed change, never a room ID or invitation.
+    # Separate callbacks keep delivery independent of a failed cache write.
+    version = uuid4().hex
+    transaction.on_commit(
+        lambda: cache.set("lobby:version", version, timeout=None), robust=True
+    )
     transaction.on_commit(
         lambda: async_to_sync(get_channel_layer().group_send)(
-            "lobby", {"type": "changed"}
+            "lobby", {"type": "changed", "version": version}
         ),
         robust=True,
     )
@@ -70,7 +81,8 @@ class RoomViewSet(viewsets.ModelViewSet):
             .order_by("-created_at")
         )
         return Response(
-            list(rooms.values("id", "name", "private", "host__username")[:100])
+            list(rooms.values("id", "name", "private", "host__username")[:100]),
+            headers={"Cache-Control": "private, no-store"},
         )
 
     @transaction.atomic
@@ -188,6 +200,7 @@ class RoomViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def media(self, request, pk=None):
         from datetime import timedelta
+
         from livekit import api
 
         room = self.get_object()

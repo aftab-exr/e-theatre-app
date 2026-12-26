@@ -436,6 +436,27 @@ for (const isPrivate of [true, false]) {
             expect(events.has(kind), kind).toBe(true);
         } else {
           const duplicate = await guestContext.newPage();
+          // Reproduce a dropped invalidation while keeping the lobby connection open.
+          let ending = false,
+            missed = false;
+          const observer = live ? null : await guestContext.newPage();
+          if (observer) {
+            await observer.addInitScript(() => {
+              delete window.BroadcastChannel;
+            });
+            await observer.goto(origin);
+            await observer.getByLabel("Search theatres").fill(publicName);
+            await duplicate.routeWebSocket("**/ws/lobby/", (client) => {
+              const server = client.connectToServer();
+              server.onMessage((data) => {
+                if (ending && data === "changed" && !missed) {
+                  missed = true;
+                  return;
+                }
+                client.send(data);
+              });
+            });
+          }
           await duplicate.goto(origin);
           await duplicate.getByLabel("Search theatres").fill(publicName);
           await expect(duplicate.getByText(/No theatres found/)).toBeVisible();
@@ -447,6 +468,8 @@ for (const isPrivate of [true, false]) {
           await btn(host, "Create").click();
           await expect(duplicate.getByText(publicName)).toBeVisible();
           await expect(host.getByText("Online", { exact: true })).toBeVisible();
+          if (observer)
+            await expect(observer.getByText(publicName)).toBeVisible();
           const oldLink = host.url();
           await guest.goto(origin);
           await guest.getByLabel("Search theatres").fill(publicName);
@@ -473,9 +496,26 @@ for (const isPrivate of [true, false]) {
           await guest.evaluate(() => {
             window.oldPlayer = document.querySelector("video");
           });
+          const deletion = host.waitForResponse(
+            (r) =>
+              r.request().method() === "DELETE" &&
+              r.url() === origin + "/api" + new URL(oldLink).pathname + "/",
+          );
+          ending = true;
           await btn(host, "End theatre").click();
+          expect((await deletion).status()).toBe(204);
           for (const p of [guest, host])
             await expect(p).toHaveURL(origin + "/");
+          const discovery = await guestContext.request.get(
+            origin + "/api/rooms/",
+            { params: { q: publicName } },
+          );
+          expect(discovery.status()).toBe(200);
+          expect(await discovery.json()).toEqual([]);
+          if (observer) {
+            await expect(observer.getByText(publicName)).toHaveCount(0);
+            await expect.poll(() => missed).toBe(true);
+          }
           await expect(duplicate.getByText(publicName)).toHaveCount(0);
           await expect
             .poll(() =>

@@ -4,6 +4,7 @@ import time
 import jwt
 from django.contrib.sessions.models import Session
 from django.conf import settings
+from django.core.cache import cache
 from channels.testing import WebsocketCommunicator
 from django.test import TransactionTestCase
 from e_theatre_project.asgi import application
@@ -65,11 +66,12 @@ class Access(TestCase):
             guest.post(path + "join/", {"invite": expired}).status_code, 403
         )
         token = host.post(path + "join/").json()["invite"]
-        with self.captureOnCommitCallbacks() as callbacks:
+        before = cache.get("lobby:version")
+        with self.captureOnCommitCallbacks(execute=True):
             self.assertEqual(
                 guest.post(path + "join/", dict(invite=token)).status_code, 200
             )
-        self.assertEqual(len(callbacks), 1)
+        self.assertNotEqual(cache.get("lobby:version"), before)
         with self.captureOnCommitCallbacks() as callbacks:
             self.assertEqual(guest.post(path + "join/").status_code, 200)
         self.assertEqual(callbacks, [])
@@ -281,3 +283,48 @@ class Sockets(TransactionTestCase):
         self.assertEqual(await guest.receive_json_from(), {"type": "removed"})
         self.assertEqual((await guest.receive_output(timeout=5))["code"], 4403)
         await guest.disconnect()
+
+    async def test_lobby_recovers_missed_end_on_heartbeat(self):
+        from channels.db import database_sync_to_async
+        from channels.layers import get_channel_layer
+
+        lobby = WebsocketCommunicator(
+            application,
+            "/ws/lobby/",
+            headers=[(b"origin", b"http://localhost"), (b"cookie", self.cookies[1])],
+        )
+        self.assertTrue((await lobby.connect(timeout=5))[0])
+        layer = get_channel_layer()
+        send = layer.group_send
+
+        async def lose_lobby(group, event):
+            if group != "lobby":
+                await send(group, event)
+
+        @database_sync_to_async
+        def end():
+            client = APIClient()
+            client.cookies["sessionid"] = self.cookies[0].decode().split("=")[1]
+            room = Room.objects.get()
+            with patch.object(layer, "group_send", lose_lobby):
+                self.assertEqual(
+                    client.delete(f"/api/rooms/{room.pk}/").status_code, 204
+                )
+            self.assertFalse(Room.objects.filter(pk=room.pk).exists())
+            client.cookies["sessionid"] = self.cookies[1].decode().split("=")[1]
+            response = client.get("/api/rooms/")
+            self.assertIn("no-store", response["Cache-Control"])
+            self.assertEqual(response.json(), [])
+            self.assertEqual(
+                client.post(f"/api/rooms/{room.pk}/join/").status_code, 404
+            )
+
+        try:
+            await end()
+            await lobby.send_to(text_data="ping")
+            self.assertEqual(await lobby.receive_from(), "changed")
+            self.assertEqual(await lobby.receive_from(), "pong")
+            await lobby.send_to(text_data="ping")
+            self.assertEqual(await lobby.receive_from(), "pong")
+        finally:
+            await lobby.disconnect()

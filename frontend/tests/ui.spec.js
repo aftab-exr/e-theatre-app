@@ -98,3 +98,64 @@ if (!live)
       .poll(() => page.evaluate(() => window.discoveryCancelled))
       .toBe(true);
   });
+
+if (!live)
+  test("discovery discards a late response and reconciles after reconnect", async ({
+    page,
+    baseURL,
+  }) => {
+    await page.route("**/auth/me/", (r) =>
+      r.fulfill({ json: { user: { username: "qa" } } }),
+    );
+    let socket;
+    await page.routeWebSocket("**/ws/lobby/", (ws) => {
+      socket = ws;
+    });
+    await page.addInitScript(() => {
+      const original = window.fetch;
+      const oldRoom = {
+        name: "Earlier room",
+        id: "local",
+        host__username: "qa",
+      };
+      window.fetch = async (url, options) => {
+        if (!String(url).startsWith("/api/rooms/?"))
+          return original(url, options);
+        if (window.holdNext) {
+          window.holdNext = false;
+          // Simulate a transport whose response arrives despite cancellation.
+          await new Promise((resolve) => {
+            window.releaseOld = resolve;
+          });
+          return Response.json([oldRoom]);
+        }
+        return Response.json(window.ended ? [] : [oldRoom]);
+      };
+    });
+    await page.goto(baseURL);
+    const ticket = page.getByText("Earlier room");
+    await expect(ticket).toBeVisible();
+    await expect.poll(() => Boolean(socket)).toBe(true);
+    await page.evaluate(() => {
+      window.holdNext = true;
+    });
+    socket.send("changed");
+    await page.waitForFunction(() => Boolean(window.releaseOld));
+    await page.evaluate(() => {
+      window.ended = true;
+    });
+    socket.send("changed");
+    await expect(page.getByText(/No theatres found/)).toBeVisible();
+    await page.evaluate(async () => {
+      window.releaseOld();
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      );
+    });
+    await expect(ticket).toHaveCount(0);
+    await page.evaluate(() => {
+      window.ended = false;
+    });
+    await socket.close({ code: 1012, reason: "restart" });
+    await expect(ticket).toBeVisible();
+  });
