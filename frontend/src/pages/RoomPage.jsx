@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useContext } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { AuthContext } from "../context/session";
 import { api } from "../api";
+import { mergeChat } from "../sync";
 import Player from "../components/Player";
 import Live from "../components/Live";
 
@@ -15,27 +16,55 @@ export default function RoomPage() {
     [state, setState] = useState(),
     [messages, setMessages] = useState([]),
     [people, setPeople] = useState([]),
+    [draft, setDraft] = useState(""),
+    [sending, setSending] = useState(false),
+    [unread, setUnread] = useState(false),
     [live, setLive] = useState(false),
     [peopleTab, setTab] = useState(false);
   const socket = useRef(),
-    log = useRef();
+    log = useRef(),
+    pending = useRef(),
+    outgoing = useRef(null),
+    ids = useRef([]),
+    tab = useRef(false);
+  function finishSend() {
+    clearTimeout(pending.current);
+    pending.current = null;
+    setSending(false);
+  }
   useEffect(() => {
     let disposed = false,
       timer,
       pulse,
       attempt = 0;
+    function finish(ended) {
+      if (disposed) return;
+      disposed = true;
+      clearInterval(pulse);
+      clearTimeout(timer);
+      finishSend();
+      socket.current?.close();
+      setRoom(null);
+      notify(ended ? "Theatre ended." : "The theatre closed or access ended.");
+      go("/", { replace: true });
+    }
     async function join() {
       try {
         if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))
-          throw Error("Invalid invitation.");
+          return setStatus("Invalid invitation.");
         const data = await api(path + "join/", {
           invite: location.hash.slice(1),
         });
         if (disposed) return;
+        if (location.hash) go("/rooms/" + id, { replace: true });
         setRoom(data);
         connect();
       } catch (e) {
-        if (!disposed) setStatus(e.message);
+        if (disposed) return;
+        if (e.status === 404) return finish(true);
+        setStatus(e.message);
+        if (!e.status || e.status >= 500)
+          timer = setTimeout(join, Math.min(20000, 1000 * 2 ** attempt++));
       }
     }
     function connect() {
@@ -50,74 +79,122 @@ export default function RoomPage() {
       let last = Date.now();
       ws.onopen = () => {
         if (disposed) return ws.close();
-        setStatus("Online");
-        attempt = 0;
+        setStatus("Synchronizing…");
         pulse = setInterval(() => {
           if (Date.now() - last > 52000) ws.close();
           else if (ws.readyState === 1)
-            ws.send(JSON.stringify({ type: "ping" }));
+            ws.send(JSON.stringify({ type: "ping", messageIds: ids.current }));
         }, 20000);
       };
       ws.onmessage = (e) => {
+        if (disposed || socket.current !== ws) return;
         last = Date.now();
-        const d = JSON.parse(e.data);
+        let d;
+        try {
+          d = JSON.parse(e.data);
+        } catch {
+          return ws.close();
+        }
         switch (d.type) {
-          case "state":
-            setRoom(
-              (current) => current && { ...current, current_video_url: d.src },
+          case "state": {
+            attempt = 0;
+            setStatus("Online");
+            const received = performance.now();
+            setRoom((current) =>
+              current && current.version > d.updated
+                ? current
+                : current && {
+                    ...current,
+                    version: d.updated,
+                    current_video_url: d.src,
+                    name: d.name,
+                    private: d.private,
+                  },
             );
             setState((current) =>
-              current?.updated > d.updated
-                ? current
-                : { ...d, received: performance.now() },
+              current?.updated > d.updated ? current : { ...d, received },
             );
             break;
+          }
           case "presence":
             setPeople(d.users);
             break;
           case "history":
+            ids.current = d.items.map((m) => m.id);
+            if (
+              outgoing.current &&
+              d.items.some(
+                (m) =>
+                  m.clientId === outgoing.current &&
+                  m.username === user.username,
+              )
+            ) {
+              finishSend();
+              outgoing.current = null;
+              setDraft("");
+            }
             setMessages(d.items);
             break;
           case "chat":
-            setMessages((rows) =>
-              rows.some((m) => m.id === d.id) ? rows : [...rows, d].slice(-100),
-            );
+            if (d.ack && d.clientId === outgoing.current) {
+              outgoing.current = null;
+              finishSend();
+              setDraft("");
+            }
+            if (tab.current && !d.ack) setUnread(true);
+            if (!ids.current.includes(d.id))
+              ids.current = [...ids.current, d.id]
+                .sort((a, b) => a - b)
+                .slice(-100);
+            setMessages((rows) => mergeChat(rows, d));
             break;
-          case "reload":
-            location.reload();
+          case "closed":
+            finish(true);
             break;
           case "error":
+            if (pending.current) finishSend();
             notify(d.message);
         }
       };
       ws.onclose = (e) => {
         clearInterval(pulse);
         if (disposed) return;
-        if (e.code === 4403) {
-          setRoom(null);
-          setStatus("The theatre closed or access ended.");
-          return;
+        if (pending.current) {
+          finishSend();
+          notify("Delivery uncertain. Check history before retrying.");
         }
+        if (e.code === 4403 || e.code === 4404) return finish(e.code === 4404);
         setStatus("Reconnecting…");
-        timer = setTimeout(connect, Math.min(20000, 700 * 2 ** attempt++));
-        if (attempt % 3 === 0)
-          api(path).catch((error) => {
-            if (!disposed && [403, 404].includes(error.status)) {
-              clearTimeout(timer);
-              setRoom(null);
-              setStatus("Room unavailable. Refresh to retry.");
-            }
-          });
+        retry();
       };
+    }
+    function retry() {
+      timer = setTimeout(
+        async () => {
+          try {
+            // Verify existing membership. Rejoining here would undo an explicit leave.
+            const current = await api(path);
+            if (disposed) return;
+            setRoom((old) => ({ ...old, ...current }));
+            connect();
+          } catch (e) {
+            if (disposed) return;
+            if ([403, 404].includes(e.status)) return finish(e.status === 404);
+            retry();
+          }
+        },
+        Math.min(20000, 700 * 2 ** attempt++),
+      );
     }
     join();
     return () => {
       disposed = true;
       clearInterval(pulse);
       clearTimeout(timer);
+      clearTimeout(pending.current);
       socket.current?.close();
     };
-  }, [id, path, notify]);
+  }, [id, path, notify, go, user.username]);
   useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [messages, peopleTab]);
@@ -126,8 +203,14 @@ export default function RoomPage() {
       notify("Waiting for connection.");
       return false;
     }
-    socket.current.send(JSON.stringify(data));
-    return true;
+    try {
+      socket.current.send(JSON.stringify(data));
+      return true;
+    } catch {
+      notify("Connection lost. Please retry.");
+      socket.current.close();
+      return false;
+    }
   }
   if (!room)
     return (
@@ -148,7 +231,7 @@ export default function RoomPage() {
       return;
     try {
       await (host ? api(path, null, "DELETE") : api(path + "leave/", {}));
-      go("/");
+      go("/", { replace: true });
     } catch (e) {
       notify(e.message);
     }
@@ -166,7 +249,11 @@ export default function RoomPage() {
     }
     try {
       await navigator.clipboard.writeText(url);
-      notify(room.private ? "Invitation copied · Valid for 24 hours" : "Invitation copied");
+      notify(
+        room.private
+          ? "Invitation copied · Valid for 24 hours"
+          : "Invitation copied",
+      );
     } catch {
       prompt("Copy invitation", url);
     }
@@ -249,10 +336,23 @@ export default function RoomPage() {
         </section>
         <section className="panel chat">
           <div className="row">
-            <button aria-pressed={!peopleTab} onClick={() => setTab(false)}>
-              Chat
+            <button
+              aria-pressed={!peopleTab}
+              onClick={() => {
+                tab.current = false;
+                setTab(false);
+                setUnread(false);
+              }}
+            >
+              Chat{unread ? " •" : ""}
             </button>
-            <button aria-pressed={peopleTab} onClick={() => setTab(true)}>
+            <button
+              aria-pressed={peopleTab}
+              onClick={() => {
+                tab.current = true;
+                setTab(true);
+              }}
+            >
               People ({people.length})
             </button>
           </div>
@@ -295,22 +395,42 @@ export default function RoomPage() {
                 className="row"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const input = e.target.message;
+                  if (!draft.trim() || pending.current) return;
+                  outgoing.current ??= crypto.randomUUID();
                   if (
-                    input.value.trim() &&
-                    send({ type: "chat", text: input.value })
-                  )
-                    input.value = "";
+                    send({
+                      type: "chat",
+                      text: draft,
+                      clientId: outgoing.current,
+                    })
+                  ) {
+                    setSending(true);
+                    pending.current = setTimeout(() => {
+                      finishSend();
+                      notify(
+                        "Delivery uncertain. Check history before retrying.",
+                      );
+                      socket.current?.close();
+                    }, 10000);
+                  }
                 }}
               >
                 <input
                   aria-label="Message"
                   name="message"
+                  value={draft}
+                  readOnly={sending}
+                  onChange={(e) => {
+                    outgoing.current = null;
+                    setDraft(e.target.value);
+                  }}
                   maxLength="500"
                   required
                   placeholder="Say something…"
                 />
-                <button>Send</button>
+                <button disabled={sending || status !== "Online"}>
+                  {sending ? "Sending…" : "Send"}
+                </button>
               </form>
             </>
           )}

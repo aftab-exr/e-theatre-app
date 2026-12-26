@@ -4,6 +4,44 @@ import { api } from "../api";
 export default function RoomList() {
   const [rooms, setRooms] = useState(),
     [q, setQ] = useState("");
+  const [revision, refresh] = useState(0);
+  useEffect(() => {
+    let ws,
+      closed = false,
+      timer,
+      pulse,
+      failures = 0;
+    function connect() {
+      ws = new WebSocket(
+        (location.protocol === "https:" ? "wss://" : "ws://") +
+          location.host +
+          "/ws/lobby/",
+      );
+      ws.onopen = () => {
+        if (closed) return ws.close();
+        failures = 0;
+        refresh((n) => n + 1);
+        pulse = setInterval(() => {
+          if (ws.readyState === 1) ws.send("ping");
+        }, 45000);
+      };
+      ws.onmessage = (e) => {
+        if (e.data === "changed") refresh((n) => n + 1);
+      };
+      ws.onclose = (e) => {
+        clearInterval(pulse);
+        if (!closed && e.code !== 4403)
+          timer = setTimeout(connect, Math.min(20000, 1000 * 2 ** failures++));
+      };
+    }
+    connect();
+    return () => {
+      closed = true;
+      clearTimeout(timer);
+      clearInterval(pulse);
+      ws.close();
+    };
+  }, []);
   useEffect(() => {
     let alive = true;
     const timer = setTimeout(
@@ -17,7 +55,7 @@ export default function RoomList() {
       alive = false;
       clearTimeout(timer);
     };
-  }, [q]);
+  }, [q, revision]);
   return (
     <>
       <input
@@ -31,7 +69,7 @@ export default function RoomList() {
         {rooms === undefined ? (
           <p className="skeleton">Finding theatres…</p>
         ) : rooms === null ? (
-          <button onClick={() => location.reload()}>Retry discovery</button>
+          <button onClick={() => refresh((n) => n + 1)}>Retry discovery</button>
         ) : rooms.length ? (
           rooms.map((room) => (
             <Link

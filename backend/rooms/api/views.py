@@ -11,15 +11,26 @@ from rest_framework import viewsets, serializers
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
-from rooms.models import Room
+from rooms.models import Room, Presence
 from .serializers import RoomSerializer
 
 
 def notify(room, kind, **data):
+    group = f"room.{room.pk}"
     transaction.on_commit(
         lambda: async_to_sync(get_channel_layer().group_send)(
-            f"room.{room.pk}", {"type": "deliver", "payload": {"type": kind, **data}}
-        )
+            group, {"type": "deliver", "payload": {"type": kind, **data}}
+        ),
+        robust=True,
+    )
+
+
+def lobby_changed():
+    transaction.on_commit(
+        lambda: async_to_sync(get_channel_layer().group_send)(
+            "lobby", {"type": "changed"}
+        ),
+        robust=True,
     )
 
 
@@ -41,7 +52,10 @@ class RoomViewSet(viewsets.ModelViewSet):
         return super().get_throttles()
 
     def get_queryset(self):
-        return Room.objects.select_related("host").filter(members=self.request.user)
+        rooms = Room.objects.filter(members=self.request.user)
+        if self.action in ("partial_update", "remove", "leave", "destroy"):
+            return rooms.select_for_update()
+        return rooms.select_related("host")
 
     def list(self, request):
         q = request.query_params.get("q", "")
@@ -63,6 +77,7 @@ class RoomViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         room = serializer.save(host=self.request.user)
         room.members.add(self.request.user)
+        lobby_changed()
 
     def owned(self):
         room = self.get_object()
@@ -70,22 +85,31 @@ class RoomViewSet(viewsets.ModelViewSet):
             raise PermissionDenied("Only the host can do this.")
         return room
 
+    @transaction.atomic
     def partial_update(self, request, pk=None):
         room = self.owned()
         form = self.get_serializer(room, data=request.data, partial=True)
         form.is_valid(raise_exception=True)
-        form.save(playback_state="paused", current_timestamp=0, updated=timezone.now())
-        notify(room, "reload")
+        if (
+            form.validated_data.get("current_video_url", room.current_video_url)
+            != room.current_video_url
+        ):
+            form.save(
+                playback_state="paused", current_timestamp=0, updated=timezone.now()
+            )
+        else:
+            form.save()
+        notify(room, "metadata")
+        lobby_changed()
         return Response(form.data)
 
+    @transaction.atomic
     def destroy(self, request, pk=None):
         room = self.owned()
-        key = room.pk
+        notify(room, "closed")
         room.delete()
-        disconnect(key)
-        async_to_sync(get_channel_layer().group_send)(
-            f"room.{key}", {"type": "deliver", "payload": {"type": "closed"}}
-        )
+        lobby_changed()
+        transaction.on_commit(lambda: disconnect(pk))
         return Response(status=204)
 
     @action(detail=True, methods=["post"])
@@ -126,13 +150,16 @@ class RoomViewSet(viewsets.ModelViewSet):
         )
 
     @action(detail=True, methods=["post"])
+    @transaction.atomic
     def leave(self, request, pk=None):
         room = self.get_object()
         if room.host_id == request.user.pk:
             raise PermissionDenied("Close the theatre to end the party.")
         room.members.remove(request.user)
-        disconnect(pk, request.user.pk)
+        Presence.objects.filter(room=room, user=request.user).delete()
         notify(room, "removed", user=request.user.pk)
+        lobby_changed()
+        transaction.on_commit(lambda: disconnect(pk, request.user.pk))
         return Response(status=204)
 
     @action(detail=True, methods=["post"])
@@ -147,8 +174,10 @@ class RoomViewSet(viewsets.ModelViewSet):
         user = get_object_or_404(room.members.exclude(pk=room.host_id), pk=target)
         room.blocked.add(user)
         room.members.remove(user)
-        transaction.on_commit(lambda: disconnect(room.pk, target))
+        Presence.objects.filter(room=room, user=user).delete()
         notify(room, "removed", user=target)
+        lobby_changed()
+        transaction.on_commit(lambda: disconnect(room.pk, target))
         return Response(status=204)
 
     @action(detail=True, methods=["post"])

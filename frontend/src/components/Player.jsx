@@ -12,20 +12,36 @@ export default function Player({ src, host, state, send }) {
     [blocked, setBlocked] = useState(false),
     [error, setError] = useState("");
   useEffect(() => {
+    const element = video.current;
+    return () => element?.pause();
+  }, []);
+  useEffect(() => {
     const v = video.current;
+    let cancelled = false;
+    let seeking = state?.seek;
     function sync() {
       if (!duration || !state) return;
       const time = target(state, performance.now(), duration);
-      if (Math.abs(time - v.currentTime) > (state.playing ? 0.75 : 0.05))
+      if (
+        seeking ||
+        Math.abs(time - v.currentTime) > (state.playing ? 0.75 : 0.05)
+      )
         v.currentTime = time;
+      seeking = false;
       if (!state.playing || time >= duration) {
         v.pause();
         setBlocked(false);
-      } else if (v.paused && !blocked) v.play().catch(() => setBlocked(true));
+      } else if (v.paused && !blocked)
+        v.play().catch((e) => {
+          if (!cancelled && e.name !== "AbortError") setBlocked(true);
+        });
     }
     sync();
     const timer = setInterval(sync, 1500);
-    return () => clearInterval(timer);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, [state, duration, blocked]);
   if (!src)
     return (
@@ -76,12 +92,16 @@ export default function Player({ src, host, state, send }) {
         {host && (
           <button
             disabled={!duration || !state}
-            onClick={() =>
+            onClick={() => {
+              const current =
+                scrub ?? (video.current.ended ? 0 : video.current.currentTime);
+              clearTimeout(seekTimer.current);
+              setScrub(null);
               send({
                 type: state.playing ? "pause" : "play",
-                position: position >= duration ? 0 : position,
-              })
-            }
+                position: current,
+              });
+            }}
           >
             {state?.playing ? "Pause" : "Play"}
           </button>

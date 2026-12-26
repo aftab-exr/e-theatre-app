@@ -189,3 +189,85 @@ class Sockets(TransactionTestCase):
         self.assertEqual((await guest.receive_output(timeout=3))["code"], 4403)
         await guest.disconnect()
         await host.disconnect()
+
+    async def test_chat_ack_replay_and_missed_group_delivery(self):
+        from channels.layers import get_channel_layer
+        from .models import Message, Presence
+
+        async def open_socket(cookie):
+            client = WebsocketCommunicator(
+                application,
+                self.path,
+                headers=[(b"origin", b"http://localhost"), (b"cookie", cookie)],
+            )
+            self.assertTrue((await client.connect(timeout=5))[0])
+            for kind in ("history", "state", "presence"):
+                self.assertEqual(
+                    (await client.receive_json_from(timeout=5))["type"], kind
+                )
+            return client
+
+        host = await open_socket(self.cookies[0])
+        guest = await open_socket(self.cookies[1])
+        self.assertEqual((await host.receive_json_from())["type"], "presence")
+        # Simulate a lost Redis subscription while both TCP sockets stay open.
+        group = "room." + self.path.split("/")[-2]
+        layer = get_channel_layer()
+        async for channel in Presence.objects.values_list("channel", flat=True):
+            await layer.group_discard(group, channel)
+        event = {
+            "type": "chat",
+            "text": "hello",
+            "clientId": "50a1d7e4-dda5-41c2-a3c4-68a921f0923c",
+        }
+        await guest.send_json_to(event)
+        ack = await guest.receive_json_from(timeout=5)
+        self.assertTrue(ack["ack"])
+        self.assertEqual(ack["username"], "guest")
+        self.assertTrue(ack["sent"])
+        await guest.send_json_to(event)
+        self.assertEqual((await guest.receive_json_from())["id"], ack["id"])
+        self.assertEqual(await Message.objects.acount(), 1)
+        await host.send_json_to({"type": "ping", "messageIds": []})
+        for kind in ("state", "presence", "history"):
+            packet = await host.receive_json_from(timeout=5)
+            self.assertEqual(packet["type"], kind)
+        self.assertEqual(packet["items"][0]["id"], ack["id"])
+        await guest.send_json_to({"type": "chat", "text": "resumed"})
+        self.assertEqual((await host.receive_json_from(timeout=5))["text"], "resumed")
+        self.assertTrue((await guest.receive_json_from())["ack"])
+        await guest.disconnect()
+        await host.disconnect()
+
+    async def test_guest_controls_and_removed_membership(self):
+        from channels.db import database_sync_to_async
+        from .models import Presence
+
+        guest = WebsocketCommunicator(
+            application,
+            self.path,
+            headers=[(b"origin", b"http://localhost"), (b"cookie", self.cookies[1])],
+        )
+        self.assertTrue((await guest.connect(timeout=5))[0])
+        for _ in range(3):
+            await guest.receive_json_from()
+        for kind in ("play", "pause", "seek"):
+            await guest.send_json_to({"type": kind, "position": 27})
+            self.assertEqual((await guest.receive_json_from())["message"], "Host only.")
+        room = await Room.objects.aget()
+        self.assertEqual(room.current_timestamp, 0)
+        self.assertEqual(room.playback_state, "paused")
+
+        @database_sync_to_async
+        def remove():
+            client = APIClient()
+            client.cookies["sessionid"] = self.cookies[0].decode().split("=")[1]
+            return client.post(
+                f"/api/rooms/{room.pk}/remove/",
+                {"user": User.objects.get(username="guest").pk},
+            ).status_code
+
+        self.assertEqual(await remove(), 204)
+        self.assertFalse(await Presence.objects.aexists())
+        self.assertEqual((await guest.receive_output(timeout=5))["code"], 4403)
+        await guest.disconnect()

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { target } from "../src/sync.js";
+import { target, mergeChat } from "../src/sync.js";
 const state = {
   playing: true,
   position: 15,
@@ -13,3 +13,20 @@ test("late join and time elapsed since snapshot", () =>
 test("paused position stays fixed", () =>
   assert.equal(target({ ...state, playing: false }, 2500, 90), 15));
 test("clamps to duration", () => assert.equal(target(state, 2500, 20), 20));
+
+test("history and duplicate or reordered socket events converge by saved ID", () => {
+  const initial = [{ id: 1 }, { id: 3 }];
+  const ordered = mergeChat(initial, { id: 2 });
+  assert.deepEqual(
+    ordered.map((row) => row.id),
+    [1, 2, 3],
+  );
+  assert.equal(mergeChat(ordered, { id: 2 }), ordered);
+  assert.equal(
+    mergeChat(
+      Array.from({ length: 100 }, (_, id) => ({ id })),
+      { id: 100 },
+    )[0].id,
+    1,
+  );
+});

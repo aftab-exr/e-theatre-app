@@ -2,7 +2,7 @@ import { useState, useContext } from "react";
 import { Link, Navigate, useLocation } from "react-router-dom";
 import { AuthContext } from "../context/session";
 import { api } from "../api";
-export default function LoginPage({ register = false }) {
+export default function LoginPage({ register = false, onSwitch }) {
   const { user, setUser } = useContext(AuthContext);
   const { state } = useLocation();
   const [error, setError] = useState(""),
@@ -63,9 +63,15 @@ export default function LoginPage({ register = false }) {
       <button disabled={busy}>
         {register ? "Create account" : "Enter theatre"}
       </button>
-      <Link state={state} to={register ? "/login" : "/register"}>
-        {register ? "Already a member? Log in" : "Create an account"}
-      </Link>
+      {onSwitch ? (
+        <button type="button" className="alt" onClick={onSwitch}>
+          {register ? "Already a member? Log in" : "Create an account"}
+        </button>
+      ) : (
+        <Link state={state} to={register ? "/login" : "/register"}>
+          {register ? "Already a member? Log in" : "Create an account"}
+        </Link>
+      )}
     </form>
   );
 }

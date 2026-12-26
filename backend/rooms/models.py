@@ -56,9 +56,15 @@ class Message(models.Model):
     author = models.ForeignKey(User, on_delete=models.CASCADE)
     body = models.CharField(max_length=500)
     sent = models.DateTimeField(auto_now_add=True)
+    client_id = models.UUIDField(null=True, blank=True)
 
     class Meta:
         indexes = [models.Index(fields=["room", "-id"], name="chat_room_recent")]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["room", "author", "client_id"], name="chat_once_per_sender"
+            )
+        ]
 
 
 class Presence(models.Model):
